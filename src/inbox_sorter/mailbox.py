@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import ssl as ssl_lib
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ class Message:
     subject: str = ""
     list_unsubscribe: str = ""
     list_unsubscribe_post: str = ""
+    date: dt.datetime | None = None  # when the server received it (INTERNALDATE)
 
 
 def leaf_name(name: str, delimiter: str) -> str:
@@ -37,6 +39,13 @@ def leaf_name(name: str, delimiter: str) -> str:
 
 def is_at_folder(name: str, delimiter: str) -> bool:
     return leaf_name(name, delimiter).startswith("@")
+
+
+ARCHIVE_PREFIX = "@SaneArchive"
+
+
+def is_archive_folder(name: str, delimiter: str) -> bool:
+    return leaf_name(name, delimiter).lower().startswith(ARCHIVE_PREFIX.lower())
 
 
 class Reconnect(Exception):
@@ -52,6 +61,9 @@ class Mailbox(Protocol):
 
         With a limit, return only the newest `limit` of them.
         """
+
+    def fetch_before(self, folder: str, before: dt.date) -> list[Message]:
+        """Return messages the server received before the given date, oldest first."""
 
     def move(self, folder: str, uids: list[int], dest: str) -> None:
         """Move messages from one folder to another."""
@@ -129,10 +141,17 @@ class ImapMailbox:
         uids = sorted(u for u in self.client.search(["UID", f"{after_uid + 1}:*"]) if u > after_uid)
         if limit is not None:
             uids = uids[-limit:]
+        return self._fetch(uids)
+
+    def fetch_before(self, folder: str, before: dt.date) -> list[Message]:
+        self._select(folder, readonly=True)
+        return self._fetch(sorted(self.client.search(["BEFORE", before])))
+
+    def _fetch(self, uids: list[int]) -> list[Message]:
         messages: list[Message] = []
         for start in range(0, len(uids), FETCH_BATCH):
             batch = uids[start : start + FETCH_BATCH]
-            data = self.client.fetch(batch, [b"ENVELOPE", UNSUB_FIELDS])
+            data = self.client.fetch(batch, [b"ENVELOPE", b"INTERNALDATE", UNSUB_FIELDS])
             for uid in batch:
                 item = data.get(uid, {})
                 env = item.get(b"ENVELOPE")
@@ -147,6 +166,7 @@ class ImapMailbox:
                         subject=_decode(env.subject),
                         list_unsubscribe=unsub,
                         list_unsubscribe_post=unsub_post,
+                        date=item.get(b"INTERNALDATE"),
                     )
                 )
         return messages
@@ -156,7 +176,8 @@ class ImapMailbox:
             return
         self._select(folder, readonly=False)
         if self._has_move:
-            self.client.move(uids, dest)
+            for start in range(0, len(uids), 500):
+                self.client.move(uids[start : start + 500], dest)
         else:
             self.client.copy(uids, dest)
             self.client.delete_messages(uids)

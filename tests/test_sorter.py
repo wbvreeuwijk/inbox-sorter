@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import datetime as dt
+
 import pytest
 
 from inbox_sorter.config import AccountConfig, ManualRule
@@ -19,17 +21,21 @@ class FakeMailbox:
         self.moves = []
         self._n = 0
 
-    def deliver(self, folder, sender, message_id=None, unsub="", unsub_post=""):
+    def deliver(self, folder, sender, message_id=None, unsub="", unsub_post="", date=None):
         self._n += 1
         mid = message_id or f"<m{self._n}@test>"
         uid = self.uidnext[folder]
         self.uidnext[folder] += 1
-        self.folders[folder][uid] = Message(uid, sender, mid, f"subject {self._n}", unsub, unsub_post)
+        date = date or dt.datetime(2026, 12, 17, 12, 0)
+        self.folders[folder][uid] = Message(uid, sender, mid, f"subject {self._n}", unsub, unsub_post, date)
         return uid
 
     def user_move(self, folder, uid, dest):
         msg = self.folders[folder].pop(uid)
-        return self.deliver(dest, msg.sender, msg.message_id, msg.list_unsubscribe, msg.list_unsubscribe_post)
+        return self.deliver(dest, msg.sender, msg.message_id, msg.list_unsubscribe, msg.list_unsubscribe_post, msg.date)
+
+    def fetch_before(self, folder, before):
+        return sorted((m for m in self.folders[folder].values() if m.date.date() < before), key=lambda m: m.uid)
 
     def find(self, folder, sender):
         return [m for m in self.folders[folder].values() if m.sender == sender]
@@ -181,6 +187,51 @@ def test_moving_between_training_folders_retrains(store):
     mb.user_move(LATER, msg.uid, NEWS)
     sorter.run_cycle()
     assert sorter.folder_for("n@paper.com") == NEWS
+
+
+def test_two_senders_from_one_domain_become_a_domain_rule(store):
+    sorter, mb = make(store)
+    sorter.run_cycle()
+    for sender in ("news@shop.com", "deals@shop.com"):
+        uid = mb.deliver("INBOX", sender)
+        sorter.run_cycle()
+        mb.user_move("INBOX", uid, LATER)
+        sorter.run_cycle()
+    assert store.get_rule("test", "domain", "shop.com").folder == LATER
+    assert store.sender_rules_for_domain("test", "shop.com") == []
+
+    # A third sender from that domain is filed without any training.
+    mb.deliver("INBOX", "orders@shop.com")
+    sorter.run_cycle()
+    assert mb.find(LATER, "orders@shop.com")
+
+    # Moving one back to the inbox makes an exception for just that sender.
+    msg = mb.find(LATER, "orders@shop.com")[0]
+    mb.user_move(LATER, msg.uid, "INBOX")
+    sorter.run_cycle()
+    assert sorter.folder_for("orders@shop.com") == "INBOX"
+    assert sorter.folder_for("other@shop.com") == LATER
+
+
+def test_no_domain_rule_for_public_providers_or_split_folders(store):
+    sorter, mb = make(store)
+    mb.deliver(LATER, "anna@gmail.com")
+    mb.deliver(LATER, "piet@gmail.com")
+    mb.deliver(LATER, "a@split.com")
+    mb.deliver(NEWS, "b@split.com")
+    sorter.run_cycle()
+    assert store.get_rule("test", "domain", "gmail.com") is None
+    assert store.get_rule("test", "domain", "split.com") is None
+
+
+def test_bootstrap_promotes_domains(store):
+    sorter, mb = make(store)
+    mb.deliver(NEWS, "a@paper.nl")
+    mb.deliver(NEWS, "b@paper.nl")
+    mb.deliver(NEWS, "c@paper.nl")
+    sorter.run_cycle()
+    assert store.get_rule("test", "domain", "paper.nl").folder == NEWS
+    assert store.sender_rules_for_domain("test", "paper.nl") == []
 
 
 def test_sender_rule_beats_domain_rule(store):
@@ -344,3 +395,52 @@ def test_training_folders_setting_limits_the_at_folders(store):
     sorter.refresh_folders()
     assert sorter.folders == [LATER, BLACKHOLE]  # the black hole is always watched
     assert store.get_account_folders("test") == (["INBOX", LATER, BLACKHOLE], BLACKHOLE)
+
+
+ARCHIVE = "@SaneArchive"
+ARCHIVE_OLD = "@SaneArchive2023"
+
+
+def test_archive_folders_are_not_training_folders(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, ARCHIVE, BLACKHOLE]))
+    mb.deliver(ARCHIVE, "a@b.com")
+    sorter.run_cycle()
+    assert sorter.archives == [ARCHIVE]
+    assert ARCHIVE not in sorter.folders
+    assert sorter.folder_for("a@b.com") is None
+
+
+def test_archive_moves_old_inbox_mail_by_date(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, ARCHIVE, ARCHIVE_OLD, BLACKHOLE]))
+    mb.deliver("INBOX", "x@old.com", date=dt.datetime(2023, 5, 1))
+    mb.deliver("INBOX", "y@mid.com", date=dt.datetime(2025, 3, 1))
+    mb.deliver("INBOX", "z@new.com", date=dt.datetime(2026, 12, 1))
+    sorter.run_cycle()  # discovers folders; nothing configured yet
+    assert len(mb.folders["INBOX"]) == 3
+
+    store.set_archive_setting("test", ARCHIVE_OLD, "date", "2024-01-01")
+    store.set_archive_setting("test", ARCHIVE, "days", "365")
+    report = sorter.run_cycle()
+    assert report.archived == 2
+    assert mb.find(ARCHIVE_OLD, "x@old.com")
+    assert mb.find(ARCHIVE, "y@mid.com")
+    assert mb.find("INBOX", "z@new.com")
+    assert store.action_totals("test", 7)["archived"] == 2
+
+
+def test_archive_dry_run_and_moved_back_mail_stays(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", ARCHIVE, BLACKHOLE]), dry_run=True)
+    sorter.run_cycle()
+    mb.deliver("INBOX", "x@old.com", date=dt.datetime(2020, 1, 1))
+    store.set_archive_setting("test", ARCHIVE, "days", "30")
+    sorter.run_cycle()
+    assert mb.find("INBOX", "x@old.com")  # dry run
+
+    sorter.dry_run = False
+    sorter.run_cycle()
+    (msg,) = mb.find(ARCHIVE, "x@old.com")
+    mb.user_move(ARCHIVE, msg.uid, "INBOX")
+    sorter.run_cycle()
+    sorter.run_cycle()
+    assert mb.find("INBOX", "x@old.com")
+    assert sorter.folder_for("x@old.com") is None  # no rule learned from it

@@ -13,14 +13,20 @@
     {% set here = request.endpoint %}
     <a href="{{ url_for('dashboard', account=account) }}" class="{{ 'active' if here == 'dashboard' }}">Statistics</a>
     <a href="{{ url_for('rules', account=account) }}" class="{{ 'active' if here == 'rules' }}">Rules</a>
+    <a href="{{ url_for('archive', account=account) }}" class="{{ 'active' if here == 'archive' }}">Archive</a>
     <a href="{{ url_for('unsubscribes', account=account) }}" class="{{ 'active' if here == 'unsubscribes' }}">Unsubscribes</a>
     <a href="{{ url_for('activity', account=account) }}" class="{{ 'active' if here == 'activity' }}">Activity</a>
   </nav>
   {% if accounts|length > 1 %}
-  <form method="get">
+  <form method="get" style="margin-left:auto">
     <select name="account" onchange="this.form.submit()" aria-label="Account">
       {% for a in accounts %}<option {{ 'selected' if a == account }}>{{ a }}</option>{% endfor %}
     </select>
+  </form>
+  {% endif %}
+  {% if session.get('user') %}
+  <form method="post" action="{{ url_for('logout') }}" class="logout" {% if accounts|length <= 1 %}style="margin-left:auto"{% endif %}>
+    <button>Log out</button>
   </form>
   {% endif %}
 </header>

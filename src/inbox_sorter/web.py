@@ -6,18 +6,23 @@ import datetime as dt
 import hmac
 import logging
 import secrets
+import time
+from pathlib import Path
 from urllib.parse import urlsplit
 
-from flask import Flask, Response, abort, flash, redirect, render_template, request, url_for
+from flask import (
+    Flask, Response, abort, flash, redirect, render_template, request, session, url_for,
+)
 
 from . import db
 from .config import Config
 from .db import Store
+from .sorter import archive_cutoff
 
 log = logging.getLogger(__name__)
 
 PERIODS = (7, 30, 90)
-FILED = (db.MOVED, db.TRASHED)
+FILED = (db.MOVED, db.TRASHED, db.ARCHIVED)
 
 
 def daily_series(counts: dict[str, int], days: int) -> list[dict]:
@@ -29,34 +34,82 @@ def daily_series(counts: dict[str, int], days: int) -> list[dict]:
     return series
 
 
+def _secret_key(data_dir: Path) -> bytes:
+    """A signing key for login cookies, kept in the data folder so logins survive restarts."""
+    path = data_dir / "web-secret.key"
+    try:
+        key = path.read_bytes()
+        if len(key) >= 32:
+            return key
+    except OSError:
+        pass
+    key = secrets.token_bytes(32)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(key)
+        path.chmod(0o600)
+    except OSError:
+        log.warning("Could not save the web UI key; you'll be logged out on restart")
+    return key
+
+
+def _safe_next(target: str | None) -> str:
+    # Only redirect to a path on this site after login.
+    if target and target.startswith("/") and not target.startswith("//"):
+        return target
+    return "/"
+
+
 def create_app(config: Config, store: Store) -> Flask:
     app = Flask(__name__)
-    # Only used to sign flash messages; a per-process key is fine.
-    app.secret_key = secrets.token_bytes(32)
+    app.secret_key = _secret_key(config.data_dir)
+    app.config.update(
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        PERMANENT_SESSION_LIFETIME=dt.timedelta(days=30),
+    )
     web = config.web
     names = [a.name for a in config.accounts]
 
     @app.before_request
     def guard() -> Response | None:
-        if request.path == "/healthz":
+        if request.path == "/healthz" or request.path.startswith("/static/"):
             return None
-        if web.password:
-            auth = request.authorization
-            ok = (
-                auth is not None
-                and hmac.compare_digest(auth.username or "", web.username)
-                and hmac.compare_digest(auth.password or "", web.password)
-            )
-            if not ok:
-                return Response(
-                    "Login required", 401, {"WWW-Authenticate": 'Basic realm="inbox-sorter"'}
-                )
         if request.method == "POST":
             # Block cross-site form posts: the browser must say the form came from here.
             source = request.headers.get("Origin") or request.headers.get("Referer")
             if not source or urlsplit(source).netloc != request.host:
                 abort(403)
+        if web.password and request.endpoint != "login" and not session.get("user"):
+            return redirect(url_for("login", next=request.full_path.rstrip("?")))
         return None
+
+    @app.route("/login", methods=["GET", "POST"])
+    def login():
+        if not web.password:
+            return redirect("/")
+        error = None
+        if request.method == "POST":
+            user = request.form.get("username", "")
+            password = request.form.get("password", "")
+            ok_user = hmac.compare_digest(user.encode(), web.username.encode())
+            ok_pw = hmac.compare_digest(password.encode(), web.password.encode())
+            if ok_user and ok_pw:
+                session.clear()
+                session.permanent = True
+                session["user"] = user
+                return redirect(_safe_next(request.form.get("next")))
+            time.sleep(1)  # slow down password guessing
+            error = "Wrong username or password."
+        return render_template(
+            "login.html", error=error, next=request.values.get("next", "/"),
+            username=request.form.get("username", web.username),
+        )
+
+    @app.post("/logout")
+    def logout():
+        session.clear()
+        return redirect(url_for("login"))
 
     def current_account() -> str:
         name = request.values.get("account") or names[0]
@@ -93,6 +146,7 @@ def create_app(config: Config, store: Store) -> Flask:
             moved_back=moved_back,
             accuracy=(1 - moved_back / filed) if filed else None,
             learned=totals.get(db.LEARNED, 0),
+            archived=totals.get(db.ARCHIVED, 0),
             unsubscribed=totals.get(db.UNSUBSCRIBED, 0),
             series=series,
             series_max=max([s["n"] for s in series] + [1]),
@@ -146,6 +200,47 @@ def create_app(config: Config, store: Store) -> Flask:
             abort(400)
         back = {k: v for k, v in (("folder", request.form.get("f")), ("q", request.form.get("q"))) if v}
         return redirect(url_for("rules", account=account, **back))
+
+    @app.get("/archive")
+    def archive():
+        account = current_account()
+        today = dt.date.today()
+        folders = []
+        for item in store.archive_settings(account):
+            cutoff = archive_cutoff(item["mode"], item["value"], today)
+            folders.append({**item, "cutoff": cutoff})
+        return render_template("archive.html", account=account, folders=folders)
+
+    @app.post("/archive")
+    def archive_post():
+        account = current_account()
+        folder = request.form.get("folder", "")
+        mode = request.form.get("mode") or None
+        value = (request.form.get("value") or "").strip() or None
+        error = None
+        if mode == "date":
+            try:
+                value = dt.date.fromisoformat(value or "").isoformat()
+            except ValueError:
+                error = "Pick a date."
+        elif mode == "days":
+            if not (value or "").isdigit() or not 1 <= int(value) <= 36500:
+                error = "Enter a number of days between 1 and 36500."
+        elif mode is None:
+            value = None
+        else:
+            abort(400)
+        if error:
+            flash(error, "error")
+        elif store.set_archive_setting(account, folder, mode, value):
+            if mode is None:
+                flash(f"Archiving into {folder} is off.", "ok")
+            else:
+                cutoff = archive_cutoff(mode, value, dt.date.today())
+                flash(f"Inbox mail received before {cutoff:%d %b %Y} will go to {folder}.", "ok")
+        else:
+            flash(f"{folder} is not an archive folder on the server.", "error")
+        return redirect(url_for("archive", account=account))
 
     @app.get("/unsubscribes")
     def unsubscribes():

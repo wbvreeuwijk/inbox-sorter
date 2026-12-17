@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 from collections import defaultdict
 from collections.abc import Callable
@@ -10,10 +11,34 @@ from dataclasses import dataclass, field
 from . import db
 from .config import AccountConfig
 from .db import Store
-from .mailbox import Mailbox, Message, is_at_folder, leaf_name
+from .mailbox import Mailbox, Message, is_archive_folder, is_at_folder, leaf_name
 from .unsubscribe import Result
 
 log = logging.getLogger(__name__)
+
+
+# Senders at these domains are unrelated people, so they never get a domain rule.
+PUBLIC_MAIL_DOMAINS = frozenset("""
+gmail.com googlemail.com outlook.com hotmail.com hotmail.nl hotmail.co.uk live.com live.nl
+live.co.uk msn.com yahoo.com yahoo.co.uk ymail.com icloud.com me.com mac.com aol.com
+proton.me protonmail.com pm.me gmx.com gmx.net gmx.de web.de mail.com zoho.com
+fastmail.com hey.com ziggo.nl kpnmail.nl kpnplanet.nl planet.nl xs4all.nl home.nl
+chello.nl hetnet.nl telfort.nl upcmail.nl quicknet.nl casema.nl tiscali.nl online.nl
+""".split())
+
+ARCHIVE_BATCH_LOG = 5
+
+
+def archive_cutoff(mode: str | None, value: str | None, today: dt.date) -> dt.date | None:
+    """Mail received before the returned date belongs in the archive folder."""
+    try:
+        if mode == "date" and value:
+            return dt.date.fromisoformat(value)
+        if mode == "days" and value:
+            return today - dt.timedelta(days=int(value))
+    except ValueError:
+        return None
+    return None
 
 
 def domain_candidates(sender: str) -> list[str]:
@@ -30,6 +55,7 @@ class CycleReport:
     moved: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     moved_back: int = 0
     unsubscribed: int = 0
+    archived: int = 0
 
     @property
     def total_moved(self) -> int:
@@ -53,13 +79,19 @@ class Sorter:
         self.name = account.name
         self.folders: list[str] = []  # the @-folders in use
         self.blackhole: str | None = None
+        self.archives: list[str] = []  # the @SaneArchive… folders
         self._warned: set[str] = set()
+        own = account.username.rsplit("@", 1)[-1].lower() if "@" in account.username else ""
+        self.no_domain_rules = PUBLIC_MAIL_DOMAINS | set(account.no_domain_rules) | {own}
 
     # --- folders ---------------------------------------------------------
 
     def refresh_folders(self) -> None:
         """Find the @-folders on the server. Nothing else is learned from or filed into."""
-        found = [(n, d) for n, d in self.mailbox.list_folders() if is_at_folder(n, d)]
+        listed = self.mailbox.list_folders()
+        archives = [n for n, d in listed if is_archive_folder(n, d)]
+        # Archive folders are filled by date, never by rules or training.
+        found = [(n, d) for n, d in listed if is_at_folder(n, d) and not is_archive_folder(n, d)]
         wanted = self.account.training_folders
         if wanted:
             selected = [n for n, d in found if n in wanted or leaf_name(n, d) in wanted]
@@ -79,8 +111,11 @@ class Sorter:
             log.info("[%s] Using folders: %s", self.name, ", ".join(selected) or "(none)")
             if blackhole:
                 log.info("[%s] Black hole: %s", self.name, blackhole)
-        self.folders, self.blackhole = selected, blackhole
+        if archives != self.archives and archives:
+            log.info("[%s] Archive folders: %s", self.name, ", ".join(archives))
+        self.folders, self.blackhole, self.archives = selected, blackhole, archives
         self.store.set_account_folders(self.name, [self.account.inbox] + selected, blackhole)
+        self.store.sync_archive_folders(self.name, archives)
 
     def allowed(self, folder: str) -> bool:
         return folder == self.account.inbox or folder in self.folders
@@ -109,6 +144,9 @@ class Sorter:
         rule = self.store.get_rule(self.name, "sender", sender)
         if rule:
             return rule.folder
+        return self._domain_folder(sender)
+
+    def _domain_folder(self, sender: str) -> str | None:
         for domain in domain_candidates(sender):
             rule = self.store.get_rule(self.name, "domain", domain)
             if rule:
@@ -123,15 +161,46 @@ class Sorter:
         return rule_folder
 
     def _learn(self, msg: Message, folder: str, source: str, overwrite: bool = True) -> bool:
-        if not msg.sender:
+        sender = msg.sender
+        if not sender or "@" not in sender:
             return False
-        if not overwrite and self.store.get_rule(self.name, "sender", msg.sender):
+        existing = self.store.get_rule(self.name, "sender", sender)
+        if existing and not overwrite:
             return False
-        changed = self.store.set_rule(self.name, "sender", msg.sender, folder, source)
+        if self._domain_folder(sender) == folder:
+            # A domain rule already covers this; drop any exception for the sender.
+            if existing:
+                self.store.delete_rule(self.name, "sender", sender)
+                log.info("[%s] Learned (%s): %s -> %s (domain rule)", self.name, source, sender, folder)
+                return True
+            return False
+        changed = self.store.set_rule(self.name, "sender", sender, folder, source)
         if changed:
-            log.info("[%s] Learned (%s): %s -> %s", self.name, source, msg.sender, folder)
-            self.store.log_event(self.name, db.LEARNED, msg.sender, folder, source)
+            log.info("[%s] Learned (%s): %s -> %s", self.name, source, sender, folder)
+            self.store.log_event(self.name, db.LEARNED, sender, folder, source)
+        if folder != self.account.inbox:
+            changed = self._promote_domain(sender.rsplit("@", 1)[1], folder, source) or changed
         return changed
+
+    def _promote_domain(self, domain: str, folder: str, source: str) -> bool:
+        """Replace two or more sender rules for one domain and folder with a domain rule."""
+        if domain in self.no_domain_rules:
+            return False
+        current = self.store.get_rule(self.name, "domain", domain)
+        if current and current.folder != folder:
+            return False  # the senders are exceptions to a different domain rule
+        senders = [r for r in self.store.sender_rules_for_domain(self.name, domain) if r.folder == folder]
+        if len(senders) < 2:
+            return False
+        self.store.set_rule(self.name, "domain", domain, folder, source)
+        for rule in senders:
+            self.store.delete_rule(self.name, "sender", rule.value)
+        log.info(
+            "[%s] Learned (%s): domain %s -> %s (from %d senders)",
+            self.name, source, domain, folder, len(senders),
+        )
+        self.store.log_event(self.name, db.LEARNED, f"@{domain}", folder, f"{source}, domain")
+        return True
 
     # --- folder state ----------------------------------------------------
 
@@ -229,6 +298,12 @@ class Sorter:
         to_move: dict[str, list[Message]] = defaultdict(list)
         for msg in messages:
             filed_to = self.store.get_filed_folder(self.name, msg.message_id) if msg.message_id else None
+            if filed_to and filed_to in self.archives:
+                # Moved back out of an archive: keep it in the inbox from now on.
+                self.store.add_archive_exempt(self.name, msg.message_id)
+                self.store.forget_filed(self.name, msg.message_id)
+                log.info("[%s] %s moved back to the inbox from %s", self.name, msg.sender, filed_to)
+                continue
             if filed_to and filed_to != inbox:
                 # The user moved something we filed back to the inbox: retrain.
                 log.info("[%s] %s moved back to the inbox from %s", self.name, msg.sender, filed_to)
@@ -264,14 +339,56 @@ class Sorter:
             report.moved[rule_folder] += len(batch)
         self._commit(inbox, messages)
 
+    def archive_inbox(self, report: CycleReport, today: dt.date | None = None) -> None:
+        """Move inbox mail past each @SaneArchive folder's date into that folder."""
+        today = today or dt.date.today()
+        cutoffs = []
+        for setting in self.store.archive_settings(self.name):
+            if setting["folder"] not in self.archives:
+                continue
+            cutoff = archive_cutoff(setting["mode"], setting["value"], today)
+            if cutoff:
+                cutoffs.append((cutoff, setting["folder"]))
+        if not cutoffs:
+            return
+        cutoffs.sort()
+        inbox = self.account.inbox
+        exempt = self.store.archive_exempt(self.name)
+        to_move: dict[str, list[Message]] = defaultdict(list)
+        for msg in self.mailbox.fetch_before(inbox, cutoffs[-1][0]):
+            if msg.message_id and msg.message_id in exempt:
+                continue
+            received = msg.date.date() if msg.date else None
+            if received is None:
+                continue
+            # The folder with the earliest date that is still after the message.
+            dest = next((f for cutoff, f in cutoffs if received < cutoff), None)
+            if dest:
+                to_move[dest].append(msg)
+        for dest, batch in to_move.items():
+            verb = "Would archive" if self.dry_run else "Archiving"
+            log.info("[%s] %s %d message(s) to %s", self.name, verb, len(batch), dest)
+            for msg in batch[:ARCHIVE_BATCH_LOG]:
+                log.info("[%s]   %s %s: %s", self.name, msg.date.date(), msg.sender, msg.subject[:60])
+            if self.dry_run:
+                continue
+            self.mailbox.move(inbox, [m.uid for m in batch], dest)
+            for msg in batch:
+                if msg.message_id:
+                    self.store.record_filed(self.name, msg.message_id, msg.sender, dest)
+                self.store.log_event(self.name, db.ARCHIVED, msg.sender, dest)
+            report.archived += len(batch)
+
     def run_cycle(self) -> CycleReport:
         report = CycleReport()
         self.refresh_folders()
         self.scan_training_folders(report)
         self.sort_inbox(report)
-        if report.learned or report.total_moved or report.moved_back or report.unsubscribed:
+        self.archive_inbox(report)
+        if report.learned or report.total_moved or report.moved_back or report.unsubscribed or report.archived:
             log.info(
-                "[%s] Cycle: learned %d, moved %d, moved back %d, unsubscribed %d",
-                self.name, report.learned, report.total_moved, report.moved_back, report.unsubscribed,
+                "[%s] Cycle: learned %d, moved %d, moved back %d, unsubscribed %d, archived %d",
+                self.name, report.learned, report.total_moved, report.moved_back,
+                report.unsubscribed, report.archived,
             )
         return report

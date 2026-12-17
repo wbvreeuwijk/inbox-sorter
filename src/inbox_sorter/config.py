@@ -62,6 +62,9 @@ class AccountConfig:
     trash_folder: str | None = None
     unsubscribe: bool = True
     smtp: SmtpConfig | None = None
+    # Extra domains that must never get a domain rule (on top of the built-in
+    # list of public mail providers and your own address's domain).
+    no_domain_rules: list[str] = field(default_factory=list)
 
 
 
@@ -175,6 +178,7 @@ def load_config(path: str | Path) -> Config:
                 trash_folder=item.get("trash_folder"),
                 unsubscribe=bool(item.get("unsubscribe", True)),
                 smtp=_parse_smtp(item.get("smtp"), item, password),
+                no_domain_rules=[d.lower().lstrip("@") for d in item.get("no_domain_rules") or []],
             )
         )
     if not accounts:

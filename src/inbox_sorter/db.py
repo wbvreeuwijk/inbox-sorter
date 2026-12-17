@@ -42,6 +42,21 @@ CREATE TABLE IF NOT EXISTS account_folders (
     blackhole TEXT
 );
 
+CREATE TABLE IF NOT EXISTS archive_settings (
+    account TEXT NOT NULL,
+    folder  TEXT NOT NULL,
+    mode    TEXT,                 -- NULL (off), 'date' or 'days'
+    value   TEXT,                 -- an ISO date, or a number of days
+    present INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (account, folder)
+);
+
+CREATE TABLE IF NOT EXISTS archive_exempt (
+    account    TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (account, message_id)
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id      INTEGER PRIMARY KEY,
     account TEXT NOT NULL,
@@ -71,6 +86,7 @@ TRASHED = "trashed"        # sent to trash by a black-hole rule
 LEARNED = "learned"        # rule learned from the user moving a message
 MOVED_BACK = "moved_back"  # the user undid one of our moves
 UNSUBSCRIBED = "unsubscribe"
+ARCHIVED = "archived"      # moved from the inbox to an @SaneArchive folder
 
 
 @dataclass(frozen=True)
@@ -157,6 +173,15 @@ class Store:
             rows = self._conn.execute(query, args).fetchall()
         return [Rule(**dict(r)) for r in rows]
 
+    def sender_rules_for_domain(self, account: str, domain: str) -> list[Rule]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM rules WHERE account=? AND kind='sender'
+                   AND substr(value, instr(value, '@') + 1) = ?""",
+                (account, domain.lower()),
+            ).fetchall()
+        return [Rule(**dict(r)) for r in rows]
+
     def rule_counts(self, account: str) -> dict[str, int]:
         with self._lock:
             rows = self._conn.execute(
@@ -184,6 +209,49 @@ class Store:
         if not row:
             return [], None
         return json.loads(row["folders"]), row["blackhole"]
+
+    # --- archive folders ------------------------------------------------
+
+    def sync_archive_folders(self, account: str, folders: list[str]) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE archive_settings SET present=0 WHERE account=?", (account,))
+            for folder in folders:
+                self._conn.execute(
+                    """INSERT INTO archive_settings (account, folder, present) VALUES (?, ?, 1)
+                       ON CONFLICT (account, folder) DO UPDATE SET present=1""",
+                    (account, folder),
+                )
+
+    def archive_settings(self, account: str) -> list[dict]:
+        """The archive folders currently on the server, with their settings."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT folder, mode, value FROM archive_settings WHERE account=? AND present=1 ORDER BY folder",
+                (account,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_archive_setting(self, account: str, folder: str, mode: str | None, value: str | None) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE archive_settings SET mode=?, value=? WHERE account=? AND folder=? AND present=1",
+                (mode, value, account, folder),
+            )
+            return cur.rowcount > 0
+
+    def add_archive_exempt(self, account: str, message_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO archive_exempt (account, message_id) VALUES (?, ?)",
+                (account, message_id),
+            )
+
+    def archive_exempt(self, account: str) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT message_id FROM archive_exempt WHERE account=?", (account,)
+            ).fetchall()
+        return {r["message_id"] for r in rows}
 
     # --- folder state ----------------------------------------------------
 

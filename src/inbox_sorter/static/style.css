@@ -40,7 +40,6 @@ header {
 header .brand { font-weight: 600; }
 header nav a { color: var(--text-secondary); text-decoration: none; margin-right: 16px; }
 header nav a.active, header nav a:hover { color: var(--text-primary); }
-header form { margin-left: auto; }
 main { max-width: 1100px; margin: 0 auto; padding: 24px; }
 h1 { font-size: 20px; margin: 0 0 16px; }
 h2 { font-size: 15px; margin: 0 0 12px; }
@@ -97,3 +96,9 @@ form.inline { display: inline-flex; gap: 6px; align-items: center; margin: 0; }
 .hbar-cell { width: 45%; }
 details summary { cursor: pointer; color: var(--text-secondary); font-size: 12px; margin-top: 8px; }
 a { color: var(--accent); }
+main.login { max-width: 360px; margin-top: 12vh; }
+main.login form { display: flex; flex-direction: column; gap: 12px; }
+main.login label { display: flex; flex-direction: column; gap: 4px; color: var(--text-secondary); font-size: 12px; }
+main.login input { font-size: 14px; padding: 8px; }
+main.login button { padding: 8px; }
+header .logout { margin: 0 0 0 8px; }

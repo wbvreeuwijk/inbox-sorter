@@ -102,6 +102,11 @@ info "docker-compose.yml"
 
 if [[ -f data/config.yaml && -f .env ]]; then
   info "data/config.yaml and .env already exist; keeping them"
+  # Earlier versions put the web UI on port 8080.
+  if grep -q '^  port: 8080$' data/config.yaml 2>/dev/null; then
+    sudo sed -i 's/^  port: 8080$/  port: 8000/' data/config.yaml
+    info "Moved the web UI from port 8080 to 8000 in data/config.yaml"
+  fi
 else
   echo
   info "Your mail account (use an app password if your provider offers one):"

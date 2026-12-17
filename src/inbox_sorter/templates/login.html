@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Log in · inbox-sorter</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<main class="login">
+  <form method="post" action="{{ url_for('login') }}" class="card">
+    <h1>inbox-sorter</h1>
+    {% if error %}<div class="flash error">{{ error }}</div>{% endif %}
+    <input type="hidden" name="next" value="{{ next }}">
+    <label>Username<input name="username" value="{{ username }}" autocomplete="username" required></label>
+    <label>Password<input name="password" type="password" autocomplete="current-password" required autofocus></label>
+    <button class="primary">Log in</button>
+  </form>
+</main>
+</body>
+</html>

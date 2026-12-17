@@ -14,7 +14,7 @@ log_level: INFO
 data_dir: /data
 
 # Web UI for editing rules and viewing statistics (http://<pi-address>:8000).
-# Basic-auth login; leave the password unset only on a network you trust.
+# Log in as `username` with the password; leave the password unset only on a network you trust.
 web:
   enabled: true
   port: 8000
@@ -62,6 +62,13 @@ accounts:
     #   host: smtp.example.com
     #   port: 465
     #   ssl: true
+
+    # Senders from these domains never get a domain rule, on top of the
+    # built-in list of public mail providers and your own domain.
+    # no_domain_rules:
+    #   - mycompany.com
+
+    # Archive folders (names starting with @SaneArchive) are set up in the web UI.
 
     # Optional fixed rules. A sender rule beats a domain rule; a domain rule
     # also covers subdomains. These are re-applied on every start.
