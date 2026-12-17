@@ -23,6 +23,19 @@ web:
   # Address of the web UI as you open it, for links in the Daily Digest.
   # public_url: http://raspberrypi.local:8000
 
+# Local AI model. The built-in model needs no setup: switch it on (or to
+# "suggest only") on the web UI's Settings page. It learns from the subject
+# and text of mail in your folders and never sends mail anywhere.
+# Optionally, a local LLM via Ollama gives a second opinion when the built-in
+# model isn't sure (start it with: docker compose --profile llm up -d).
+# ai:
+#   ollama_url: http://ollama:11434
+#   ollama_model: gemma3:1b
+#   ollama_timeout: 120
+#   folder_descriptions:          # helps the LLM; optional
+#     "@SaneLater": "notifications, receipts and updates that can wait"
+#     "@SaneNews": "newsletters and promotions"
+
 accounts:
   - name: personal
     host: imap.example.com

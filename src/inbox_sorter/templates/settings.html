@@ -10,7 +10,11 @@
       <tr>
         <td style="width:40%"><label for="s-{{ r.s.key }}"><strong>{{ r.s.label }}</strong></label><br><span class="muted">{{ r.s.help }}</span></td>
         <td>
-          {% if r.s.kind == 'bool' %}
+          {% if r.s.kind == 'choice' %}
+          <select id="s-{{ r.s.key }}" name="{{ r.s.key }}">
+            {% for key, label in r.s.choices %}<option value="{{ key }}" {{ 'selected' if key == r.value }}>{{ label }}</option>{% endfor %}
+          </select>
+          {% elif r.s.kind == 'bool' %}
           <input type="hidden" name="{{ r.s.key }}" value="0">
           <input type="checkbox" id="s-{{ r.s.key }}" name="{{ r.s.key }}" value="1" {{ 'checked' if r.value }}>
           {% else %}
@@ -23,6 +27,27 @@
     <p><button class="primary">Save settings</button></p>
   </form>
   <p class="muted" style="margin:0">Times use the time zone {{ zone }} (set <code>TZ</code> in the .env file to change it).</p>
+</div>
+<div class="card">
+  <h2>Local AI model</h2>
+  <p class="muted" style="margin-top:0">The model learns from the subject and text of mail in your inbox and @-folders, and from every message you move.
+    It only looks at mail from senders without a rule who aren't your contacts. Nothing leaves the Pi{% if ollama_url %}, except to your own Ollama server{% endif %}.</p>
+  {% if ai_counts %}
+  <table>
+    <tr><th>Folder</th><th>Examples</th></tr>
+    {% for f, n in ai_counts.items() %}
+    <tr><td>{{ f }}</td><td>{{ n }}{% if n < ai_min %} <span class="muted">(needs {{ ai_min }} before it is used)</span>{% endif %}</td></tr>
+    {% endfor %}
+  </table>
+  <p>{% if ai_ready %}<span class="pill">ready</span>{% else %}<span class="muted">Not enough examples yet: it needs at least two folders with {{ ai_min }} examples.</span>{% endif %}</p>
+  {% else %}
+  <p class="muted">No examples yet. With the model switched on, it reads up to 150 recent messages from each folder, one folder every few minutes.</p>
+  {% endif %}
+  <p class="muted">LLM: {% if ollama_url %}<code>{{ ollama_model }}</code> at <code>{{ ollama_url }}</code>{% else %}not set up (add <code>ollama_url</code> under <code>ai:</code> in the config){% endif %}.</p>
+  <form method="post" class="inline" action="{{ url_for('ai_reset') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="account" value="{{ account }}">
+    <button>Forget all examples and start over</button>
+  </form>
 </div>
 <div class="card">
   <h2>Special folders</h2>

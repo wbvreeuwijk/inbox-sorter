@@ -196,3 +196,21 @@ def test_snoozed_noreplies_and_deepclean_pages(setup):
     page = client.post("/deepclean", headers=POST, follow_redirects=True, data={
         "account": "me", "action": "move", "sender": "deals@shop.com", "folder": "INBOX"})
     assert b"Pick a sender and an @-folder" in page.data
+
+
+def test_ai_settings(setup):
+    from inbox_sorter import settings
+    client, store = setup
+    store.add_ai_sample("me", "<a@x>", "INBOX", ["hello", "there"], "seed")
+    page = client.get("/settings?account=me")
+    assert b"Local AI model" in page.data and b"Suggest only" in page.data and b"not set up" in page.data
+    form = {s.key: str(s.default) for s in settings.SETTINGS if s.kind == "int"}
+    form.update({"account": "me", "ai_mode": "on", "ai_confidence": "90"})
+    client.post("/settings", headers=POST, data=form)
+    assert settings.get(store, "me", "ai_mode") == "on"
+    form["ai_mode"] = "maybe"
+    assert b"pick one of the options" in client.post("/settings", headers=POST, data=form, follow_redirects=True).data
+    client.post("/settings/ai-reset", headers=POST, data={"account": "me"})
+    assert store.ai_sample_counts("me") == {}
+    store.log_event("me", "ai", "x@y.com", "@SaneLater", "AI 91% sure")
+    assert b"Filed by AI" in client.get("/activity?account=me").data

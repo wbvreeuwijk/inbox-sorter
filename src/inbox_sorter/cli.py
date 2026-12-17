@@ -12,6 +12,7 @@ import threading
 from .config import Config, ConfigError, load_config
 from .db import Store
 from .mailbox import ImapMailbox, Reconnect, is_at_folder
+from .ollama import Ollama
 from .sorter import Sorter
 from .unsubscribe import Unsubscriber
 
@@ -30,7 +31,12 @@ def run_account(config: Config, name: str, store: Store, stop: threading.Event, 
             mailbox = ImapMailbox(account)
             log.info("[%s] Connected to %s", name, account.host)
             unsubscriber = Unsubscriber(account.smtp, account.username, config.dry_run)
-            sorter = Sorter(account, mailbox, store, config.dry_run, unsubscriber, web_url=config.web.public_url)
+            llm = None
+            if config.ai.ollama_url:
+                llm = Ollama(config.ai.ollama_url, config.ai.ollama_model, config.ai.ollama_timeout,
+                             config.ai.folder_descriptions)
+            sorter = Sorter(account, mailbox, store, config.dry_run, unsubscriber,
+                            web_url=config.web.public_url, llm=llm)
             sorter.apply_config_rules()
             backoff = 5
             while not stop.is_set():

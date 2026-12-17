@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from . import db
+from . import classifier, db
 from .config import AccountConfig
 from .db import Store
 from . import settings
@@ -32,6 +32,7 @@ chello.nl hetnet.nl telfort.nl upcmail.nl quicknet.nl casema.nl tiscali.nl onlin
 """.split())
 
 ARCHIVE_BATCH_LOG = 5
+AI_SEED_PER_FOLDER = 150  # examples read from each folder when the model starts
 
 
 ARCHIVE_NAME = "@SaneArchive"
@@ -115,6 +116,7 @@ class Sorter:
         unsubscriber: Callable[[Message], Result] | None = None,
         web_url: str = "",
         clock: Callable[[], dt.datetime] = settings.now_local,
+        llm=None,
     ):
         self.account = account
         self.mailbox = mailbox
@@ -123,6 +125,9 @@ class Sorter:
         self.unsubscriber = unsubscriber
         self.web_url = web_url
         self.clock = clock
+        self.llm = llm  # an ollama.Ollama, or None
+        self._ai_model: classifier.Model | None = None
+        self._ai_size = -1
         self.name = account.name
         self.cc_folder: str | None = None
         self.noreplies: str | None = None
@@ -361,6 +366,7 @@ class Sorter:
                 if msg.message_id:
                     self.store.forget_filed(self.name, msg.message_id)
                 user_moved.append(msg)
+            self._ai_learn(folder, user_moved, "trained")
             if folder == self.blackhole and user_moved:
                 self._handle_blackhole(folder, user_moved, report)
             self._commit(folder, messages)
@@ -396,7 +402,7 @@ class Sorter:
                 if msg.message_id:
                     self.store.record_filed(self.name, msg.message_id, msg.sender, trash)
 
-    def decide(self, msg: Message) -> tuple[str | None, str, str]:
+    def decide(self, msg: Message, text: str = "") -> tuple[str | None, str, str]:
         """Where a new inbox message should go: (folder or None, reason, event action)."""
         inbox = self.account.inbox
         rule = self.subject_rule(msg.subject)
@@ -416,6 +422,20 @@ class Sorter:
             return self.cc_folder, "you were on CC", db.CC_SORTED
         if rule_folder == inbox:
             return None, "", ""
+        if self._ai_applies(msg):
+            pred = self.ai_predict(msg, text)
+            if pred:
+                pct = min(99, round(pred.confidence * 100))
+                who = "LLM" if pred.source == "ollama" else "AI"
+                if self.ai_mode() == "on" and pct >= self.setting("ai_confidence"):
+                    if pred.folder == inbox:
+                        return None, f"{who} {pct}% sure it belongs in the inbox", ""
+                    return pred.folder, f"{who} {pct}% sure", db.AI_SORTED
+                if self.ai_mode() == "suggest":
+                    self.store.log_event(
+                        self.name, db.AI_GUESS, msg.sender, pred.folder,
+                        f"{who} {pct}% sure" + ("" if pct >= self.setting("ai_confidence") else ", below the threshold"),
+                    )
         folder, reason = self.classify_unknown(msg)
         return folder, reason, db.AUTO_SORTED
 
@@ -426,6 +446,9 @@ class Sorter:
         inbox = self.account.inbox
         messages, _ = self._new_messages(inbox, bootstrap_limit=None)
         self._note_replies(messages)
+        texts: dict[int, str] = {}
+        if messages and self.ai_mode() != "off":
+            texts = self.mailbox.fetch_text(inbox, [m.uid for m in messages])
         to_move: dict[str, list[tuple[Message, str, str]]] = defaultdict(list)
         for msg in messages:
             filed_to = self.store.get_filed_folder(self.name, msg.message_id) if msg.message_id else None
@@ -443,11 +466,15 @@ class Sorter:
                 # The user moved something we filed back to the inbox: retrain.
                 log.info("[%s] %s moved back to the inbox from %s", self.name, msg.sender, filed_to)
                 self._learn(msg, inbox, "trained")
+                self._ai_learn(inbox, [msg], "trained")
                 self.store.forget_filed(self.name, msg.message_id)
                 self.store.log_event(self.name, db.MOVED_BACK, msg.sender, filed_to)
                 report.moved_back += 1
                 continue
-            folder, reason, action = self.decide(msg)
+            text = texts.get(msg.uid, "")
+            folder, reason, action = self.decide(msg, text)
+            if self.ai_mode() != "off" and msg.uid in texts:
+                self._ai_observe(msg, text, folder, action)
             if not folder or folder == inbox:
                 continue
             if not self.allowed_target(folder):
@@ -512,6 +539,89 @@ class Sorter:
                     self.store.record_filed(self.name, msg.message_id, msg.sender, self.archive)
                 self.store.log_event(self.name, db.ARCHIVED, msg.sender, self.archive, f"expired from {folder}")
             report.archived += len(batch)
+
+    # --- local AI model --------------------------------------------------
+
+    def ai_mode(self) -> str:
+        return self.setting("ai_mode")
+
+    def ai_classes(self) -> list[str]:
+        """Folders the model may learn and pick: the inbox and the ordinary @-folders."""
+        return [self.account.inbox] + [f for f in self.folders if f != self.blackhole]
+
+    def _ai_applies(self, msg: Message) -> bool:
+        if self.ai_mode() == "off" or not msg.sender or msg.sender in self.own_addresses:
+            return False
+        return not self.store.is_contact(self.name, msg.sender)  # people you write to stay put
+
+    def _tokens(self, msg: Message, text: str) -> list[str]:
+        return classifier.features(msg.subject, text, msg.sender, is_bulk(msg))
+
+    def ai_model(self) -> classifier.Model:
+        size = sum(self.store.ai_sample_counts(self.name).values())
+        if self._ai_model is None or size != self._ai_size:
+            self._ai_model = classifier.Model(self.store.ai_samples(self.name))
+            self._ai_size = size
+        return self._ai_model
+
+    def ai_predict(self, msg: Message, text: str) -> classifier.Prediction | None:
+        classes = self.ai_classes()
+        model = self.ai_model()
+        pred = model.predict(self._tokens(msg, text))
+        if pred and pred.folder not in classes:
+            pred = None
+        sure = pred and pred.confidence * 100 >= self.setting("ai_confidence")
+        if not sure and self.llm and self.setting("ollama"):
+            hints = {c: model.top_words(c) for c in classes}
+            second = self.llm.classify(classes, msg.sender, msg.subject, text, hints)
+            if second and (not pred or second.confidence > pred.confidence):
+                return second
+        return pred
+
+    def _ai_learn(self, folder: str, messages: list[Message], source: str) -> None:
+        """Remember the text of messages you filed yourself, as examples for the model."""
+        if self.ai_mode() == "off" or not messages or folder not in self.ai_classes():
+            return
+        todo = [m for m in messages if m.message_id and not self.store.relabel_ai_sample(self.name, m.message_id, folder)]
+        if not todo:
+            return
+        try:
+            texts = self.mailbox.fetch_text(folder, [m.uid for m in todo])
+        except Exception as exc:
+            log.warning("[%s] Could not read message text in %s: %s", self.name, folder, exc)
+            return
+        for msg in todo:
+            self.store.add_ai_sample(self.name, msg.message_id, folder, self._tokens(msg, texts.get(msg.uid, "")), source)
+
+    def _ai_observe(self, msg: Message, text: str, folder: str | None, action: str) -> None:
+        """Sender rules you trained and contacts' mail are good examples too."""
+        inbox = self.account.inbox
+        if action == db.MOVED and folder and folder != self.blackhole:
+            label, source = folder, "rule"
+        elif folder is None and self.store.is_contact(self.name, msg.sender):
+            label, source = inbox, "contact"
+        elif folder is None and self.folder_for(msg.sender) == inbox:
+            label, source = inbox, "rule"
+        else:
+            return
+        if label in self.ai_classes():
+            self.store.add_ai_sample(self.name, msg.message_id, label, self._tokens(msg, text), source)
+
+    def seed_ai(self) -> None:
+        """Read examples from one folder per cycle until every folder has been seen."""
+        if self.ai_mode() == "off":
+            return
+        for folder in self.ai_classes():
+            key = f"ai_seeded:{folder}"
+            if self.store.get_setting(self.name, key):
+                continue
+            messages = self.mailbox.fetch_after(folder, 0, limit=AI_SEED_PER_FOLDER)
+            texts = self.mailbox.fetch_text(folder, [m.uid for m in messages])
+            for msg in messages:
+                self.store.add_ai_sample(self.name, msg.message_id, folder, self._tokens(msg, texts.get(msg.uid, "")), "seed")
+            self.store.set_setting(self.name, key, utc_iso(self.clock()))
+            log.info("[%s] AI model: read %d examples from %s", self.name, len(messages), folder)
+            return
 
     # --- unknown senders -------------------------------------------------
 
@@ -750,6 +860,7 @@ class Sorter:
         self.refresh_folders()
         self.scan_sent()
         self.scan_training_folders(report)
+        self.seed_ai()
         self.scan_snooze_folders()
         self.wake_snoozed(report)
         self.sort_inbox(report)

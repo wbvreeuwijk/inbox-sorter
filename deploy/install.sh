@@ -97,6 +97,17 @@ services:
       options:
         max-size: "5m"
         max-file: "3"
+
+  # Optional local LLM for the AI model's second opinion. Starts only with
+  #   docker compose --profile llm up -d
+  # Needs a 64-bit Pi OS and ideally a Pi 5 with 8 GB. See DEPLOY.md in the repo.
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ollama
+    restart: unless-stopped
+    profiles: ["llm"]
+    volumes:
+      - ./ollama:/root/.ollama  # downloaded models
 EOF
 info "docker-compose.yml"
 

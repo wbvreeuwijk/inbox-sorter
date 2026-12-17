@@ -12,7 +12,7 @@ from email.parser import BytesHeaderParser
 from typing import Protocol
 
 from imapclient import IMAPClient
-from imapclient.exceptions import IMAPClientError
+from imapclient.exceptions import IMAPClientError, ProtocolError
 
 from .config import AccountConfig
 
@@ -23,6 +23,10 @@ HEADER_FIELDS = (
     b"BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID PRECEDENCE "
     b"AUTO-SUBMITTED IN-REPLY-TO REFERENCES X-AUTOREPLY X-AUTORESPOND X-AUTORESPONSE-SUPPRESS)]"
 )
+TEXT_BATCH = 25
+TEXT_BYTES = 65536
+FULL_FETCH_MAX = 512 * 1024  # without partial fetch, skip the text of bigger messages
+_NO_PARTIAL_FETCH: set[str] = set()  # hosts that mangle partial fetches
 SENT_NAMES = ("Sent", "Sent Items", "Sent Messages", "Sent Mail", "Verzonden items", "Verzonden")
 
 
@@ -103,6 +107,9 @@ class Mailbox(Protocol):
 
     def fetch_from(self, folder: str, sender: str) -> list[Message]:
         """Return messages in a folder from exactly this sender address."""
+
+    def fetch_text(self, folder: str, uids: list[int]) -> dict[int, str]:
+        """Return the readable body text of messages, without marking them read."""
 
     def move(self, folder: str, uids: list[int], dest: str) -> None:
         """Move messages from one folder to another."""
@@ -213,6 +220,35 @@ class ImapMailbox:
         self._select(folder, readonly=True)
         uids = sorted(self.client.search(["FROM", sender]))
         return [m for m in self._fetch(uids) if m.sender == sender.lower()]
+
+    def fetch_text(self, folder: str, uids: list[int]) -> dict[int, str]:
+        from .classifier import body_text
+
+        if not uids:
+            return {}
+        self._select(folder, readonly=True)
+        texts: dict[int, str] = {}
+        partial = self.account.host not in _NO_PARTIAL_FETCH
+        for start in range(0, len(uids), TEXT_BATCH):
+            batch = uids[start : start + TEXT_BATCH]
+            if partial:
+                # Only the start of each message: enough text, and big attachments aren't downloaded.
+                try:
+                    data = self.client.fetch(batch, [f"BODY.PEEK[]<0.{TEXT_BYTES}>".encode()])
+                except ProtocolError as exc:
+                    # A few servers answer partial fetches in a way the IMAP library can't
+                    # read. Use whole (small) messages for this server from now on.
+                    _NO_PARTIAL_FETCH.add(self.account.host)
+                    raise Reconnect(f"partial fetch not supported: {exc}") from exc
+            else:
+                sizes = self.client.fetch(batch, [b"RFC822.SIZE"])
+                small = [u for u in batch if sizes.get(u, {}).get(b"RFC822.SIZE", 0) <= FULL_FETCH_MAX]
+                data = self.client.fetch(small, [b"BODY.PEEK[]"]) if small else {}
+            for uid, item in data.items():
+                raw = next((v for k, v in item.items() if k.startswith(b"BODY[")), None)
+                if raw:
+                    texts[uid] = body_text(raw)
+        return texts
 
     def copy(self, folder: str, uids: list[int], dest: str) -> None:
         if uids:

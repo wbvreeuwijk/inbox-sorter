@@ -21,6 +21,7 @@ class FakeMailbox:
         self.folders = {f: {} for f in folders}
         self.moves = []
         self.appended = []
+        self.bodies = {}  # message_id -> body text
         self._n = 0
 
     def deliver(self, folder, sender, message_id=None, unsub="", unsub_post="", date=None):
@@ -80,6 +81,9 @@ class FakeMailbox:
     def delete(self, folder, uids):
         for uid in uids:
             self.folders[folder].pop(uid, None)
+
+    def fetch_text(self, folder, uids):
+        return {u: self.bodies.get(self.folders[folder][u].message_id, "") for u in uids if u in self.folders[folder]}
 
     def mark_unseen(self, folder, uids):
         for uid in uids:

@@ -84,6 +84,16 @@ class AccountConfig:
 
 
 @dataclass
+class AiConfig:
+    """Optional local LLM (Ollama). The built-in model needs no configuration."""
+    ollama_url: str = ""
+    ollama_model: str = "gemma3:1b"
+    ollama_timeout: int = 120
+    # What each folder is for, in your own words; helps the LLM.
+    folder_descriptions: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class Config:
     data_dir: Path
     accounts: list[AccountConfig]
@@ -91,6 +101,7 @@ class Config:
     scan_interval: int = 120
     log_level: str = "INFO"
     web: WebConfig = field(default_factory=WebConfig)
+    ai: AiConfig = field(default_factory=AiConfig)
 
     @property
     def db_path(self) -> Path:
@@ -246,4 +257,17 @@ def load_config(path: str | Path) -> Config:
         scan_interval=int(raw.get("scan_interval", 120)),
         log_level=str(raw.get("log_level", "INFO")).upper(),
         web=_parse_web(raw.get("web")),
+        ai=_parse_ai(raw.get("ai")),
+    )
+
+
+def _parse_ai(raw: dict | None) -> AiConfig:
+    raw = raw or {}
+    if not isinstance(raw, dict):
+        raise ConfigError("'ai' must be a mapping")
+    return AiConfig(
+        ollama_url=str(raw.get("ollama_url") or os.environ.get("OLLAMA_URL", "")).rstrip("/"),
+        ollama_model=str(raw.get("ollama_model") or "gemma3:1b"),
+        ollama_timeout=int(raw.get("ollama_timeout", 120)),
+        folder_descriptions={str(k): str(v) for k, v in (raw.get("folder_descriptions") or {}).items()},
     )

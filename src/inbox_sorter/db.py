@@ -118,6 +118,16 @@ CREATE TABLE IF NOT EXISTS jobs (
     finished_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS ai_samples (
+    account    TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    folder     TEXT NOT NULL,
+    tokens     TEXT NOT NULL,      -- space-separated features
+    source     TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (account, message_id)
+);
+
 CREATE TABLE IF NOT EXISTS deepclean (
     account TEXT NOT NULL,
     sender  TEXT NOT NULL,
@@ -161,6 +171,8 @@ CC_SORTED = "cc"            # you were only on CC
 AUTO_REPLY = "autoreply"   # an out-of-office or other automatic reply
 SNOOZE_RETURNED = "snoozed"  # came back from a snooze folder
 AUTO_SORTED = "auto"       # an unknown sender filed by the strictness setting
+AI_SORTED = "ai"           # filed by the local model
+AI_GUESS = "ai_guess"      # what the model would have done (suggest mode)
 ARCHIVED = "archived"      # expired out of an @-folder into the archive folder
 
 
@@ -712,3 +724,52 @@ class Store:
     def remove_deepclean_sender(self, account: str, sender: str) -> None:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM deepclean WHERE account=? AND sender=?", (account, sender))
+
+    # --- local AI model ------------------------------------------------------
+
+    def add_ai_sample(self, account: str, message_id: str, folder: str, tokens: list[str], source: str,
+                      keep: int = 400) -> None:
+        if not message_id or not tokens:
+            return
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO ai_samples (account, message_id, folder, tokens, source) VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT (account, message_id) DO UPDATE SET folder=excluded.folder,
+                   tokens=excluded.tokens, source=excluded.source, created_at=datetime('now')""",
+                (account, message_id, folder, " ".join(tokens), source),
+            )
+            # Keep the newest examples per folder, so the model follows your habits as they change.
+            self._conn.execute(
+                """DELETE FROM ai_samples WHERE account=? AND folder=? AND message_id NOT IN (
+                       SELECT message_id FROM ai_samples WHERE account=? AND folder=?
+                       ORDER BY created_at DESC, rowid DESC LIMIT ?)""",
+                (account, folder, account, folder, keep),
+            )
+
+    def relabel_ai_sample(self, account: str, message_id: str, folder: str) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE ai_samples SET folder=?, source='corrected' WHERE account=? AND message_id=?",
+                (folder, account, message_id),
+            )
+            return cur.rowcount > 0
+
+    def ai_samples(self, account: str) -> list[tuple[str, list[str]]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT folder, tokens FROM ai_samples WHERE account=?", (account,)
+            ).fetchall()
+        return [(r["folder"], r["tokens"].split()) for r in rows]
+
+    def ai_sample_counts(self, account: str) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT folder, COUNT(*) AS n FROM ai_samples WHERE account=? GROUP BY folder ORDER BY n DESC",
+                (account,),
+            ).fetchall()
+        return {r["folder"]: r["n"] for r in rows}
+
+    def clear_ai_samples(self, account: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM ai_samples WHERE account=?", (account,))
+            self._conn.execute("DELETE FROM settings WHERE account=? AND key LIKE 'ai_seeded:%'", (account,))

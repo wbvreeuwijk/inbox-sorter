@@ -79,6 +79,30 @@ Create any of these in your mail app, with exactly this name, to switch the feat
 
 To get a working link to the web UI in the Daily Digest, add `public_url: http://<pi-address>:8000` under `web:` in `data/config.yaml`.
 
+### Local AI model
+
+The built-in model is on in *suggest only* mode by default: it learns from your folders and logs what it would do on the Activity page ("AI guess"). When those guesses look right, set **Local AI model** to **On** on the Settings page.
+
+### Optional: a local LLM with Ollama
+
+This adds a second opinion from a small language model for mail the built-in model isn't sure about. It needs 64-bit Raspberry Pi OS, and realistically a Pi 5 with 8 GB of memory; expect several seconds per message.
+
+```bash
+cd /opt/inbox-sorter
+docker compose --profile llm up -d                    # starts the ollama container
+docker compose exec ollama ollama pull gemma3:1b      # download the model (about 1 GB)
+```
+
+Then add this to `data/config.yaml` (at the top level, not under the account), restart with `docker compose restart inbox-sorter`, and switch on **Ask the local LLM** on the Settings page:
+
+```yaml
+ai:
+  ollama_url: http://ollama:11434
+  ollama_model: gemma3:1b
+```
+
+If your compose file predates this feature, re-run the installer or copy the `ollama` service from `deploy/docker-compose.yml` in the repo.
+
 ## Troubleshooting
 
 - **"Could not log in to the mail server"**: check the server name, port (993 for SSL) and app password in `data/config.yaml` and `.env`, then run the installer again.

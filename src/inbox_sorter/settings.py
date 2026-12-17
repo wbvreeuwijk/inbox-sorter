@@ -28,6 +28,10 @@ SETTINGS = (
     Setting("blackhole_grace_days", "Black hole grace period (days)", "With a trash folder set, black-holed mail stays in the black hole this many days before going to the trash. 0 sends it straight to the trash.", "int", 7, 0, 365),
     Setting("auto_replies", "Move automatic replies", "Move out-of-office and other automatic replies to @SaneLater.", "bool", True),
     Setting("cc_folder", "Use @SaneCC", "Move mail where you are only on CC to @SaneCC (when that folder exists).", "bool", True),
+    Setting("ai_mode", "Local AI model", "Reads subject and body of mail from senders without a rule and files it like you would. Suggest only logs its guesses on the Activity page, so you can check it first.", "choice", "suggest",
+            choices=(("off", "Off"), ("suggest", "Suggest only (log guesses)"), ("on", "On (file mail)"))),
+    Setting("ai_confidence", "AI confidence needed (%)", "The model only acts when it is at least this sure. Higher means fewer mistakes but less sorted.", "int", 85, 50, 99),
+    Setting("ollama", "Ask the local LLM (Ollama)", "When the built-in model isn't sure, ask the LLM. Needs the Ollama container and ollama_url in the config. Slow on a Pi: several seconds per message.", "bool", False),
 )
 BY_KEY = {s.key: s for s in SETTINGS}
 
@@ -44,6 +48,8 @@ def get(store, account: str, key: str):
             return max(setting.minimum, min(setting.maximum, int(raw)))
         except ValueError:
             return setting.default
+    if setting.kind == "choice":
+        return raw if raw in dict(setting.choices) else setting.default
     return raw
 
 
@@ -59,6 +65,10 @@ def parse(key: str, raw: str | None) -> str:
         if not setting.minimum <= value <= setting.maximum:
             raise ValueError(f"{setting.label}: use {setting.minimum} to {setting.maximum}.")
         return str(value)
+    if setting.kind == "choice":
+        if raw not in dict(setting.choices):
+            raise ValueError(f"{setting.label}: pick one of the options.")
+        return raw
     raise ValueError("Unknown setting")
 
 

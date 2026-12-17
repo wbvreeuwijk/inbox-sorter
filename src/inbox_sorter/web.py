@@ -23,7 +23,7 @@ from .sorter import ARCHIVE_NAME, CC_NAME, NEXTWEEK_NAME, NOREPLIES_NAME, NO_REP
 log = logging.getLogger(__name__)
 
 PERIODS = (7, 30, 90)
-FILED = (db.MOVED, db.TRASHED, db.ARCHIVED, db.AUTO_SORTED, db.CC_SORTED, db.AUTO_REPLY)
+FILED = (db.MOVED, db.TRASHED, db.ARCHIVED, db.AUTO_SORTED, db.CC_SORTED, db.AUTO_REPLY, db.AI_SORTED)
 UNKNOWN_LABELS = {
     "strict": "Strict: only people you've written to stay in the inbox (Sanebox's default)",
     "bulk": "Bulk only: newsletters and mailing lists are moved, other strangers stay",
@@ -207,7 +207,7 @@ def create_app(config: Config, store: Store) -> Flask:
         if days not in PERIODS:
             days = 30
         totals = store.action_totals(account, days)
-        filed = sum(totals.get(a, 0) for a in (db.MOVED, db.TRASHED, db.CC_SORTED, db.AUTO_REPLY))
+        filed = sum(totals.get(a, 0) for a in (db.MOVED, db.TRASHED, db.CC_SORTED, db.AUTO_REPLY, db.AI_SORTED))
         moved_back = totals.get(db.MOVED_BACK, 0)
         series = daily_series(store.daily_counts(account, days, FILED), days)
         folders = store.folder_counts(account, days, FILED)
@@ -222,6 +222,8 @@ def create_app(config: Config, store: Store) -> Flask:
             accuracy=(1 - moved_back / filed) if filed else None,
             learned=totals.get(db.LEARNED, 0),
             auto_sorted=totals.get(db.AUTO_SORTED, 0),
+            ai_sorted=totals.get(db.AI_SORTED, 0),
+            ai_guesses=totals.get(db.AI_GUESS, 0),
             archived=totals.get(db.ARCHIVED, 0),
             unsubscribed=totals.get(db.UNSUBSCRIBED, 0),
             series=series,
@@ -331,8 +333,13 @@ def create_app(config: Config, store: Store) -> Flask:
         rows = [{"s": s, "value": app_settings.get(store, account, s.key)} for s in app_settings.SETTINGS]
         found = set(filter(None, (store.get_setting(account, "special_folders") or "").split(",")))
         custom = sorted(f for f in found if f not in (CC_NAME, NOREPLIES_NAME, TOMORROW_NAME, NEXTWEEK_NAME))
+        from .classifier import MIN_CLASS_SAMPLES, MIN_TOTAL_SAMPLES
+        counts = store.ai_sample_counts(account)
+        trained = {f: n for f, n in counts.items() if n >= MIN_CLASS_SAMPLES}
         return render_template(
             "settings.html", account=account, rows=rows, zone=str(app_settings.local_zone()),
+            ai_counts=counts, ai_ready=len(trained) >= 2 and sum(trained.values()) >= MIN_TOTAL_SAMPLES,
+            ai_min=MIN_CLASS_SAMPLES, ollama_url=config.ai.ollama_url, ollama_model=config.ai.ollama_model,
             special=[(n, n in found) for n in (CC_NAME, NOREPLIES_NAME, TOMORROW_NAME, NEXTWEEK_NAME, *custom)],
         )
 
@@ -349,6 +356,13 @@ def create_app(config: Config, store: Store) -> Flask:
             flash(e, "error")
         if not errors:
             flash("Settings saved. They apply from the next check of your mail.", "ok")
+        return redirect(url_for("settings_page", account=account))
+
+    @app.post("/settings/ai-reset")
+    def ai_reset():
+        account = current_account()
+        store.clear_ai_samples(account)
+        flash("The AI model starts over: it reads examples from your folders again over the next few minutes.", "ok")
         return redirect(url_for("settings_page", account=account))
 
     @app.get("/snoozed")
