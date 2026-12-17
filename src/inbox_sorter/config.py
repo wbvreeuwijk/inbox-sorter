@@ -66,6 +66,15 @@ class AccountConfig:
     # Extra domains that must never get a domain rule (on top of the built-in
     # list of public mail providers and your own address's domain).
     no_domain_rules: list[str] = field(default_factory=list)
+    # What to do with mail from senders without a rule (can be changed in the web UI):
+    #   strict - like Sanebox: only people you've written to stay in the inbox
+    #   bulk   - only newsletters and other bulk mail are moved
+    #   off    - unknown senders always stay in the inbox
+    unknown_senders: str = "strict"
+    # Leave empty to find the Sent folder automatically.
+    sent_folder: str | None = None
+    # How many recent sent messages to read on first start to learn your contacts.
+    contacts_bootstrap_limit: int = 5000
 
 
 
@@ -114,6 +123,18 @@ def _resolve_password(raw: dict, name: str, required: bool = True) -> str | None
     raise ConfigError(
         f"Account {name!r}: set one of password_env, password_file or password"
     )
+
+
+UNKNOWN_MODES = ("strict", "bulk", "off")
+
+
+def _unknown_mode(value, account: str) -> str:
+    value = str(value).lower()
+    if value in ("false", "no", "none"):
+        value = "off"
+    if value not in UNKNOWN_MODES:
+        raise ConfigError(f"Account {account!r}: unknown_senders must be one of {', '.join(UNKNOWN_MODES)}")
+    return value
 
 
 def _parse_rule(raw: dict, account: str) -> ManualRule:
@@ -193,6 +214,9 @@ def load_config(path: str | Path) -> Config:
                 unsubscribe=bool(item.get("unsubscribe", True)),
                 smtp=_parse_smtp(item.get("smtp"), item, password),
                 no_domain_rules=[d.lower().lstrip("@") for d in item.get("no_domain_rules") or []],
+                unknown_senders=_unknown_mode(item.get("unknown_senders", "strict"), name),
+                sent_folder=item.get("sent_folder") or None,
+                contacts_bootstrap_limit=int(item.get("contacts_bootstrap_limit", 5000)),
             )
         )
     if not accounts:

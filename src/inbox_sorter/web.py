@@ -23,7 +23,12 @@ from .sorter import ARCHIVE_NAME
 log = logging.getLogger(__name__)
 
 PERIODS = (7, 30, 90)
-FILED = (db.MOVED, db.TRASHED, db.ARCHIVED)
+FILED = (db.MOVED, db.TRASHED, db.ARCHIVED, db.AUTO_SORTED)
+UNKNOWN_LABELS = {
+    "strict": "Strict: only people you've written to stay in the inbox (Sanebox's default)",
+    "bulk": "Bulk only: newsletters and mailing lists are moved, other strangers stay",
+    "off": "Off: mail from unknown senders always stays in the inbox",
+}
 
 
 def daily_series(counts: dict[str, int], days: int) -> list[dict]:
@@ -203,6 +208,7 @@ def create_app(config: Config, store: Store) -> Flask:
             moved_back=moved_back,
             accuracy=(1 - moved_back / filed) if filed else None,
             learned=totals.get(db.LEARNED, 0),
+            auto_sorted=totals.get(db.AUTO_SORTED, 0),
             archived=totals.get(db.ARCHIVED, 0),
             unsubscribed=totals.get(db.UNSUBSCRIBED, 0),
             series=series,
@@ -230,6 +236,9 @@ def create_app(config: Config, store: Store) -> Flask:
             folders=folders or [config.account(account).inbox],
             blackhole=blackhole,
             trash=config.account(account).trash_folder,
+            unknown_mode=store.get_setting(account, "unknown_senders") or config.account(account).unknown_senders,
+            unknown_labels=UNKNOWN_LABELS,
+            contacts=store.contact_count(account),
         )
 
     @app.post("/rules")
@@ -287,6 +296,16 @@ def create_app(config: Config, store: Store) -> Flask:
             store.set_folder_expiry(account, folder, int(raw))
             flash(f"Mail in {folder} older than {int(raw)} days will move to the archive.", "ok")
         return redirect(url_for("archive", account=account))
+
+    @app.post("/settings/unknown")
+    def unknown_post():
+        account = current_account()
+        mode = request.form.get("mode")
+        if mode not in UNKNOWN_LABELS:
+            abort(400)
+        store.set_setting(account, "unknown_senders", mode)
+        flash(f"Unknown senders: {UNKNOWN_LABELS[mode].split(':')[0].lower()}.", "ok")
+        return redirect(url_for("rules", account=account))
 
     @app.get("/unsubscribes")
     def unsubscribes():

@@ -68,6 +68,11 @@ accounts:
     # no_domain_rules:
     #   - mycompany.com
 
+    # Mail from senders without a rule: strict (like Sanebox), bulk or off.
+    # Also adjustable in the web UI. Contacts come from your Sent folder.
+    unknown_senders: strict
+    # sent_folder: "Sent"   # found automatically if left out
+
     # Per-folder expiry (old mail moves to @SaneArchive) is set in the web UI.
 
     # Optional fixed rules. A sender rule beats a domain rule; a domain rule

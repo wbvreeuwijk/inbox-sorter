@@ -56,6 +56,9 @@ class FakeMailbox:
     def list_folders(self):
         return [(f, "/") for f in self.folders]
 
+    def find_sent_folder(self):
+        return "Sent" if "Sent" in self.folders else None
+
     def wait_for_changes(self, folder, timeout):
         pass
 
@@ -78,12 +81,12 @@ BLACKHOLE = "@SaneBlackHole"
 TRASH = "Trash"
 
 
-def make(store, mailbox=None, dry_run=False, rules=(), unsubscriber=None, trash=TRASH):
+def make(store, mailbox=None, dry_run=False, rules=(), unsubscriber=None, trash=TRASH, unknown="off"):
     mailbox = mailbox or FakeMailbox(["INBOX", LATER, NEWS, BLACKHOLE, TRASH])
     account = AccountConfig(
-        name="test", host="imap.test", username="u", password="p",
+        name="test", host="imap.test", username="me@home.nl", password="p",
         bootstrap_limit=100, rules=list(rules),
-        blackhole_folder=BLACKHOLE, trash_folder=trash,
+        blackhole_folder=BLACKHOLE, trash_folder=trash, unknown_senders=unknown,
     )
     return Sorter(account, mailbox, store, dry_run, unsubscriber), mailbox
 
@@ -452,3 +455,77 @@ def test_expiry_without_archive_folder_and_dry_run(store):
     mb.deliver(LATER, "x@old.com", date=dt.datetime(2020, 1, 1))
     sorter.run_cycle()  # no archive folder: warns, does nothing
     assert mb.find(LATER, "x@old.com")
+
+
+def deliver_full(mb, folder, sender, **fields):
+    uid = mb.deliver(folder, sender)
+    msg = mb.folders[folder][uid]
+    import dataclasses
+    mb.folders[folder][uid] = dataclasses.replace(msg, **fields)
+    return uid
+
+
+def test_contacts_are_learned_from_sent_mail(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", "Sent", LATER, NEWS, BLACKHOLE]), unknown="strict")
+    deliver_full(mb, "Sent", "me@home.nl", recipients=("Friend@Home.org", "colleague@work.com"))
+    sorter.run_cycle()
+    assert store.is_contact("test", "friend@home.org")
+    deliver_full(mb, "Sent", "me@home.nl", recipients=("new@pal.com",))
+    sorter.run_cycle()
+    assert store.contact_count("test") == 3
+
+
+def test_strict_mode_files_strangers_and_bulk_mail(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", "Sent", LATER, NEWS, BLACKHOLE]), unknown="strict")
+    deliver_full(mb, "Sent", "me@home.nl", recipients=("friend@home.org",))
+    sorter.run_cycle()
+    mb.deliver("INBOX", "friend@home.org")
+    mb.deliver("INBOX", "stranger@corp.com")
+    deliver_full(mb, "INBOX", "news@paper.com", list_unsubscribe="<https://paper.com/u>")
+    deliver_full(mb, "INBOX", "alerts@service.com", precedence="bulk")
+    mb.deliver("INBOX", "me@home.nl")  # mail from yourself stays
+    report = sorter.run_cycle()
+    assert mb.find("INBOX", "friend@home.org") and mb.find("INBOX", "me@home.nl")
+    assert mb.find(LATER, "stranger@corp.com")
+    assert mb.find(NEWS, "news@paper.com") and mb.find(NEWS, "alerts@service.com")
+    assert report.total_moved == 3
+    assert store.action_totals("test", 7)["auto"] == 3
+    # No rule is stored for auto-sorted senders, so writing to them later keeps their mail in.
+    assert store.get_rule("test", "sender", "stranger@corp.com") is None
+
+
+def test_bulk_mode_only_moves_bulk_mail(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, BLACKHOLE]), unknown="bulk")
+    sorter.run_cycle()
+    mb.deliver("INBOX", "stranger@corp.com")
+    deliver_full(mb, "INBOX", "news@paper.com", list_id="<paper.list>")
+    sorter.run_cycle()
+    assert mb.find("INBOX", "stranger@corp.com")
+    assert mb.find(LATER, "news@paper.com")  # no @SaneNews folder, so @SaneLater
+
+
+def test_moving_an_auto_sorted_message_back_trains_the_inbox(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, BLACKHOLE]), unknown="strict")
+    sorter.run_cycle()
+    mb.deliver("INBOX", "recruiter@corp.com")
+    sorter.run_cycle()
+    (msg,) = mb.find(LATER, "recruiter@corp.com")
+    mb.user_move(LATER, msg.uid, "INBOX")
+    sorter.run_cycle()
+    mb.deliver("INBOX", "recruiter@corp.com")
+    sorter.run_cycle()
+    assert len(mb.find("INBOX", "recruiter@corp.com")) == 2
+
+
+def test_rules_beat_contacts_and_setting_can_change(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", "Sent", LATER, NEWS, BLACKHOLE]), unknown="strict")
+    deliver_full(mb, "Sent", "me@home.nl", recipients=("shop@store.com",))
+    sorter.run_cycle()
+    store.set_rule("test", "sender", "shop@store.com", NEWS, "manual")
+    mb.deliver("INBOX", "shop@store.com")
+    sorter.run_cycle()
+    assert mb.find(NEWS, "shop@store.com")
+    store.set_setting("test", "unknown_senders", "off")
+    mb.deliver("INBOX", "stranger@corp.com")
+    sorter.run_cycle()
+    assert mb.find("INBOX", "stranger@corp.com")

@@ -30,6 +30,18 @@ ARCHIVE_BATCH_LOG = 5
 
 
 ARCHIVE_NAME = "@SaneArchive"
+LATER_NAME = "@SaneLater"
+NEWS_NAME = "@SaneNews"
+
+
+def is_bulk(msg: Message) -> bool:
+    """Newsletters, mailing lists and other mail sent to many people at once."""
+    return bool(
+        msg.list_id
+        or msg.list_unsubscribe
+        or msg.precedence in ("bulk", "list", "junk")
+        or msg.auto_submitted == "auto-generated"
+    )
 
 
 def domain_candidates(sender: str) -> list[str]:
@@ -71,7 +83,10 @@ class Sorter:
         self.folders: list[str] = []  # the @-folders in use
         self.blackhole: str | None = None
         self.archive: str | None = None  # where expired mail goes
+        self.sent: str | None = None
+        self._sent_checked = False
         self._warned: set[str] = set()
+        self.own_address = account.username.lower() if "@" in account.username else ""
         own = account.username.rsplit("@", 1)[-1].lower() if "@" in account.username else ""
         self.no_domain_rules = PUBLIC_MAIL_DOMAINS | set(account.no_domain_rules) | {own}
 
@@ -110,6 +125,12 @@ class Sorter:
             log.info("[%s] Archive: %s", self.name, archive)
         self.folders, self.blackhole, self.archive = selected, blackhole, archive
         self.store.set_account_folders(self.name, [self.account.inbox] + selected, blackhole, archive)
+
+    def _leaf_folder(self, leaf: str) -> str | None:
+        for name in self.folders:
+            if name == leaf or name.endswith(("." + leaf, "/" + leaf)):
+                return name
+        return None
 
     def allowed(self, folder: str) -> bool:
         return folder == self.account.inbox or folder in self.folders
@@ -294,6 +315,7 @@ class Sorter:
         inbox = self.account.inbox
         messages, _ = self._new_messages(inbox, bootstrap_limit=None)
         to_move: dict[str, list[Message]] = defaultdict(list)
+        auto: dict[int, str] = {}  # uid -> why an unknown sender was filed
         for msg in messages:
             filed_to = self.store.get_filed_folder(self.name, msg.message_id) if msg.message_id else None
             if filed_to and filed_to == self.archive:
@@ -311,6 +333,10 @@ class Sorter:
                 report.moved_back += 1
                 continue
             rule_folder = self.folder_for(msg.sender)
+            if rule_folder is None:
+                rule_folder, reason = self.classify_unknown(msg)
+                if rule_folder:
+                    auto[msg.uid] = reason
             if not rule_folder or rule_folder == inbox:
                 continue
             if not self.allowed(rule_folder):
@@ -323,9 +349,9 @@ class Sorter:
             action = db.TRASHED if rule_folder == self.blackhole else db.MOVED
             for msg in batch:
                 log.info(
-                    "[%s] %s %s -> %s: %s",
+                    "[%s] %s %s -> %s%s: %s",
                     self.name, "Would move" if self.dry_run else "Moving",
-                    msg.sender, dest, msg.subject[:80],
+                    msg.sender, dest, f" ({auto[msg.uid]})" if msg.uid in auto else "", msg.subject[:80],
                 )
             if self.dry_run:
                 continue
@@ -333,7 +359,10 @@ class Sorter:
             for msg in batch:
                 if msg.message_id:
                     self.store.record_filed(self.name, msg.message_id, msg.sender, dest)
-                self.store.log_event(self.name, action, msg.sender, rule_folder)
+                if msg.uid in auto:
+                    self.store.log_event(self.name, db.AUTO_SORTED, msg.sender, rule_folder, auto[msg.uid])
+                else:
+                    self.store.log_event(self.name, action, msg.sender, rule_folder)
             report.moved[rule_folder] += len(batch)
         self._commit(inbox, messages)
 
@@ -375,9 +404,54 @@ class Sorter:
                 self.store.log_event(self.name, db.ARCHIVED, msg.sender, self.archive, f"expired from {folder}")
             report.archived += len(batch)
 
+    # --- unknown senders -------------------------------------------------
+
+    def unknown_mode(self) -> str:
+        return self.store.get_setting(self.name, "unknown_senders") or self.account.unknown_senders
+
+    def classify_unknown(self, msg: Message) -> tuple[str | None, str]:
+        """Pick a folder for mail from a sender without any rule, like Sanebox does."""
+        mode = self.unknown_mode()
+        sender = msg.sender
+        if mode == "off" or not sender or sender == self.own_address:
+            return None, ""
+        if self.store.is_contact(self.name, sender):
+            return None, ""  # someone you've written to
+        if is_bulk(msg):
+            folder = self._leaf_folder(NEWS_NAME) or self._leaf_folder(LATER_NAME)
+            return folder, "bulk mail"
+        if mode == "strict":
+            return self._leaf_folder(LATER_NAME), "unknown sender"
+        return None, ""
+
+    def scan_sent(self) -> None:
+        """Everyone you send mail to becomes a contact whose mail stays in the inbox."""
+        if not self._sent_checked:
+            self._sent_checked = True
+            self.sent = self.account.sent_folder or self.mailbox.find_sent_folder()
+            if self.sent:
+                log.info("[%s] Learning contacts from %s", self.name, self.sent)
+            else:
+                self._warn_once("No Sent folder found; set sent_folder in the config to learn your contacts")
+        if not self.sent:
+            return
+        messages, bootstrap = self._new_messages(self.sent, self.account.contacts_bootstrap_limit)
+        addresses = {a for m in messages for a in m.recipients}
+        added = self.store.add_contacts(self.name, addresses)
+        if bootstrap:
+            log.info(
+                "[%s] Learned %d contacts from %d sent messages",
+                self.name, self.store.contact_count(self.name), len(messages),
+            )
+        else:
+            self._commit(self.sent, messages)
+            if added:
+                log.debug("[%s] %d contacts updated from sent mail", self.name, added)
+
     def run_cycle(self) -> CycleReport:
         report = CycleReport()
         self.refresh_folders()
+        self.scan_sent()
         self.scan_training_folders(report)
         self.sort_inbox(report)
         self.expire_folders(report)

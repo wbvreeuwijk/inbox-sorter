@@ -18,7 +18,10 @@ from .config import AccountConfig
 log = logging.getLogger(__name__)
 
 FETCH_BATCH = 200
-UNSUB_FIELDS = b"BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)]"
+HEADER_FIELDS = (
+    b"BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID PRECEDENCE AUTO-SUBMITTED)]"
+)
+SENT_NAMES = ("Sent", "Sent Items", "Sent Messages", "Sent Mail", "Verzonden items", "Verzonden")
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,10 @@ class Message:
     list_unsubscribe: str = ""
     list_unsubscribe_post: str = ""
     date: dt.datetime | None = None  # when the server received it (INTERNALDATE)
+    recipients: tuple[str, ...] = ()  # To, Cc and Bcc addresses, lower-cased
+    list_id: str = ""
+    precedence: str = ""
+    auto_submitted: str = ""
 
 
 def leaf_name(name: str, delimiter: str) -> str:
@@ -71,6 +78,9 @@ class Mailbox(Protocol):
     def list_folders(self) -> list[tuple[str, str]]:
         """Return (name, hierarchy delimiter) for every selectable folder."""
 
+    def find_sent_folder(self) -> str | None:
+        """The folder that holds sent mail, if there is one."""
+
     def wait_for_changes(self, folder: str, timeout: int) -> None:
         """Block until the folder changes or the timeout passes."""
 
@@ -95,17 +105,21 @@ def _sender(envelope) -> str:
     return ""
 
 
-def _unsub_headers(item: dict) -> tuple[str, str]:
+def _headers(item: dict) -> dict[str, str]:
     raw = next((v for k, v in item.items() if k.startswith(b"BODY[")), None)
     if not raw:
-        return "", ""
+        return {}
     headers = BytesHeaderParser().parsebytes(raw)
+    return {k.lower(): " ".join(str(v).split()) for k, v in headers.items()}
 
-    def get(name: str) -> str:
-        value = headers.get(name, "")
-        return " ".join(str(value).split())
 
-    return get("List-Unsubscribe"), get("List-Unsubscribe-Post")
+def _addresses(*groups) -> tuple[str, ...]:
+    result = []
+    for group in groups:
+        for addr in group or ():
+            if addr.mailbox and addr.host:
+                result.append(f"{_decode(addr.mailbox)}@{_decode(addr.host)}".lower())
+    return tuple(result)
 
 
 class ImapMailbox:
@@ -151,22 +165,26 @@ class ImapMailbox:
         messages: list[Message] = []
         for start in range(0, len(uids), FETCH_BATCH):
             batch = uids[start : start + FETCH_BATCH]
-            data = self.client.fetch(batch, [b"ENVELOPE", b"INTERNALDATE", UNSUB_FIELDS])
+            data = self.client.fetch(batch, [b"ENVELOPE", b"INTERNALDATE", HEADER_FIELDS])
             for uid in batch:
                 item = data.get(uid, {})
                 env = item.get(b"ENVELOPE")
                 if env is None:
                     continue
-                unsub, unsub_post = _unsub_headers(item)
+                headers = _headers(item)
                 messages.append(
                     Message(
                         uid=uid,
                         sender=_sender(env),
                         message_id=_decode(env.message_id).strip(),
                         subject=_decode(env.subject),
-                        list_unsubscribe=unsub,
-                        list_unsubscribe_post=unsub_post,
+                        list_unsubscribe=headers.get("list-unsubscribe", ""),
+                        list_unsubscribe_post=headers.get("list-unsubscribe-post", ""),
                         date=item.get(b"INTERNALDATE"),
+                        recipients=_addresses(env.to, env.cc, env.bcc),
+                        list_id=headers.get("list-id", ""),
+                        precedence=headers.get("precedence", "").lower(),
+                        auto_submitted=headers.get("auto-submitted", "").lower(),
                     )
                 )
         return messages
@@ -195,6 +213,19 @@ class ImapMailbox:
                 delim = delim.decode()
             result.append((name, delim or ""))
         return result
+
+    def find_sent_folder(self) -> str | None:
+        """The folder the server marks as Sent, or one with a usual name."""
+        listing = self.client.list_folders()
+        for flags, _delim, name in listing:
+            if b"\\Sent" in flags:
+                return name
+        names = {name.lower(): name for _f, _d, name in listing}
+        for candidate in SENT_NAMES:
+            for prefix in ("", "inbox.", "inbox/"):
+                if prefix + candidate.lower() in names:
+                    return names[prefix + candidate.lower()]
+        return None
 
     def wait_for_changes(self, folder: str, timeout: int) -> None:
         if not self._has_idle:

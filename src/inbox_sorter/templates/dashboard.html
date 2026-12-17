@@ -13,6 +13,7 @@
   <div class="card tile"><div class="label">Moved back by you</div><div class="value">{{ moved_back }}</div>
     <div class="sub">{% if accuracy is not none %}{{ '%.1f' % (accuracy * 100) }}% filed correctly{% else %}nothing filed yet{% endif %}</div></div>
   <div class="card tile"><div class="label">Rules learned</div><div class="value">{{ learned }}</div><div class="sub">last {{ days }} days</div></div>
+  <div class="card tile"><div class="label">Unknown senders sorted</div><div class="value">{{ auto_sorted }}</div><div class="sub">last {{ days }} days</div></div>
   <div class="card tile"><div class="label">Archived</div><div class="value">{{ archived }}</div><div class="sub">last {{ days }} days</div></div>
   <div class="card tile"><div class="label">Unsubscribe attempts</div><div class="value">{{ unsubscribed }}</div><div class="sub">last {{ days }} days</div></div>
   <div class="card tile"><div class="label">Rules in total</div><div class="value">{{ rule_total }}</div><div class="sub">across {{ rule_counts|length }} folders</div></div>

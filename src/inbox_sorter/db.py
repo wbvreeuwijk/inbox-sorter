@@ -55,6 +55,20 @@ CREATE TABLE IF NOT EXISTS archive_exempt (
     PRIMARY KEY (account, message_id)
 );
 
+CREATE TABLE IF NOT EXISTS contacts (
+    account   TEXT NOT NULL,
+    address   TEXT NOT NULL,       -- someone you have sent mail to
+    last_seen TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (account, address)
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    account TEXT NOT NULL,
+    key     TEXT NOT NULL,
+    value   TEXT NOT NULL,
+    PRIMARY KEY (account, key)
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id      INTEGER PRIMARY KEY,
     account TEXT NOT NULL,
@@ -84,6 +98,7 @@ TRASHED = "trashed"        # sent to trash by a black-hole rule
 LEARNED = "learned"        # rule learned from the user moving a message
 MOVED_BACK = "moved_back"  # the user undid one of our moves
 UNSUBSCRIBED = "unsubscribe"
+AUTO_SORTED = "auto"       # an unknown sender filed by the strictness setting
 ARCHIVED = "archived"      # expired out of an @-folder into the archive folder
 
 
@@ -220,6 +235,47 @@ class Store:
                 "SELECT archive FROM account_folders WHERE account=?", (account,)
             ).fetchone()
         return row["archive"] if row else None
+
+    # --- contacts and settings ------------------------------------------
+
+    def add_contacts(self, account: str, addresses) -> int:
+        rows = [(account, a.lower()) for a in addresses if a and "@" in a]
+        with self._lock, self._conn:
+            before = self._conn.total_changes
+            self._conn.executemany(
+                """INSERT INTO contacts (account, address) VALUES (?, ?)
+                   ON CONFLICT (account, address) DO UPDATE SET last_seen=datetime('now')""",
+                rows,
+            )
+            return self._conn.total_changes - before
+
+    def is_contact(self, account: str, address: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM contacts WHERE account=? AND address=?", (account, address.lower())
+            ).fetchone()
+        return row is not None
+
+    def contact_count(self, account: str) -> int:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT COUNT(*) FROM contacts WHERE account=?", (account,)
+            ).fetchone()[0]
+
+    def get_setting(self, account: str, key: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM settings WHERE account=? AND key=?", (account, key)
+            ).fetchone()
+        return row["value"] if row else None
+
+    def set_setting(self, account: str, key: str, value: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO settings (account, key, value) VALUES (?, ?, ?)
+                   ON CONFLICT (account, key) DO UPDATE SET value=excluded.value""",
+                (account, key, value),
+            )
 
     # --- expiry and archiving ---------------------------------------------
 

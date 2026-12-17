@@ -137,3 +137,11 @@ def test_forms_work_without_origin_header_using_the_token(setup):
     assert client.post("/rules", data=data).status_code == 403  # neither token nor origin
     assert client.post("/rules", data={**data, "csrf": token}).status_code == 302
     assert store.get_rule("me", "sender", "a@b.com").folder == "@SaneLater"
+
+
+def test_unknown_sender_setting(setup):
+    client, store = setup
+    assert b"Unknown senders" in client.get("/rules?account=me").data
+    client.post("/settings/unknown", headers=POST, data={"account": "me", "mode": "bulk"})
+    assert store.get_setting("me", "unknown_senders") == "bulk"
+    assert client.post("/settings/unknown", headers=POST, data={"account": "me", "mode": "x"}).status_code == 400

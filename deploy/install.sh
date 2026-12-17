@@ -160,6 +160,8 @@ accounts:
     password_env: IMAP_PASSWORD
     inbox: INBOX
     # Every folder whose name starts with "@" is used automatically.
+    # Mail from senders without a rule: strict (like Sanebox), bulk or off.
+    unknown_senders: strict
     bootstrap_limit: 1000
     blackhole_folder: "@SaneBlackHole"
     unsubscribe: true
