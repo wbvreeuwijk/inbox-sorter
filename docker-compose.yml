@@ -4,6 +4,8 @@ services:
     image: inbox-sorter:latest
     container_name: inbox-sorter
     restart: unless-stopped
+    ports:
+      - "8080:8080"   # web UI
     # Holds config.yaml and the SQLite database with your learned rules.
     volumes:
       - ./data:/data

@@ -6,6 +6,7 @@ from inbox_sorter.config import AccountConfig, ManualRule
 from inbox_sorter.db import Store
 from inbox_sorter.mailbox import Message
 from inbox_sorter.sorter import Sorter, domain_candidates
+from inbox_sorter.unsubscribe import Result
 
 
 class FakeMailbox:
@@ -18,17 +19,17 @@ class FakeMailbox:
         self.moves = []
         self._n = 0
 
-    def deliver(self, folder, sender, message_id=None):
+    def deliver(self, folder, sender, message_id=None, unsub="", unsub_post=""):
         self._n += 1
         mid = message_id or f"<m{self._n}@test>"
         uid = self.uidnext[folder]
         self.uidnext[folder] += 1
-        self.folders[folder][uid] = Message(uid, sender, mid, f"subject {self._n}")
+        self.folders[folder][uid] = Message(uid, sender, mid, f"subject {self._n}", unsub, unsub_post)
         return uid
 
     def user_move(self, folder, uid, dest):
         msg = self.folders[folder].pop(uid)
-        return self.deliver(dest, msg.sender, msg.message_id)
+        return self.deliver(dest, msg.sender, msg.message_id, msg.list_unsubscribe, msg.list_unsubscribe_post)
 
     def find(self, folder, sender):
         return [m for m in self.folders[folder].values() if m.sender == sender]
@@ -67,13 +68,18 @@ def store():
     s.close()
 
 
-def make(store, mailbox=None, dry_run=False, rules=()):
-    mailbox = mailbox or FakeMailbox(["INBOX", LATER, NEWS])
+BLACKHOLE = "@SaneBlackHole"
+TRASH = "Trash"
+
+
+def make(store, mailbox=None, dry_run=False, rules=(), unsubscriber=None, trash=TRASH):
+    mailbox = mailbox or FakeMailbox(["INBOX", LATER, NEWS, BLACKHOLE, TRASH])
     account = AccountConfig(
         name="test", host="imap.test", username="u", password="p",
         training_folders=[LATER, NEWS], bootstrap_limit=100, rules=list(rules),
+        blackhole_folder=BLACKHOLE, trash_folder=trash,
     )
-    return Sorter(account, mailbox, store, dry_run), mailbox
+    return Sorter(account, mailbox, store, dry_run, unsubscriber), mailbox
 
 
 def test_domain_candidates():
@@ -98,7 +104,7 @@ def test_bootstrap_seeds_rules_from_existing_folders_and_leaves_inbox_alone(stor
 
 
 def test_bootstrap_newest_placement_wins(store):
-    sorter, mb = make(store, FakeMailbox(["INBOX", LATER]))
+    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, BLACKHOLE, TRASH]))
     sorter.account.training_folders = [LATER]
     mb.deliver(LATER, "x@a.com")
     mb.deliver(LATER, "x@a.com")
@@ -209,3 +215,94 @@ def test_uidvalidity_change_resyncs_without_reprocessing(store):
     store.set_rule("test", "sender", "x@y.com", LATER, "manual")
     report = sorter.run_cycle()
     assert report.total_moved == 0  # existing mail after a resync is left alone
+
+
+class RecordingUnsubscriber:
+    def __init__(self, status="ok"):
+        self.calls = []
+        self.status = status
+
+    def __call__(self, msg):
+        self.calls.append(msg.sender)
+        return Result("one-click", "https://x/unsub", self.status, "HTTP 200")
+
+
+def test_blackhole_unsubscribes_trashes_and_blocks_future_mail(store):
+    unsub = RecordingUnsubscriber()
+    sorter, mb = make(store, unsubscriber=unsub)
+    sorter.run_cycle()
+    uid = mb.deliver("INBOX", "spam@junk.com", unsub="<https://x/unsub>", unsub_post="List-Unsubscribe=One-Click")
+    sorter.run_cycle()
+
+    mb.user_move("INBOX", uid, BLACKHOLE)
+    report = sorter.run_cycle()
+    assert unsub.calls == ["spam@junk.com"]
+    assert report.unsubscribed == 1
+    assert mb.find(TRASH, "spam@junk.com") and not mb.find(BLACKHOLE, "spam@junk.com")
+    assert store.list_unsubscribes("test")[0]["status"] == "ok"
+
+    mb.deliver("INBOX", "spam@junk.com")
+    sorter.run_cycle()
+    assert len(mb.find(TRASH, "spam@junk.com")) == 2
+    assert unsub.calls == ["spam@junk.com"]  # not unsubscribed twice
+
+
+def test_blackhole_without_trash_keeps_mail_in_blackhole(store):
+    sorter, mb = make(store, unsubscriber=RecordingUnsubscriber(), trash=None)
+    sorter.run_cycle()
+    uid = mb.deliver("INBOX", "spam@junk.com")
+    sorter.run_cycle()
+    mb.user_move("INBOX", uid, BLACKHOLE)
+    sorter.run_cycle()
+    mb.deliver("INBOX", "spam@junk.com")
+    report = sorter.run_cycle()
+    assert len(mb.find(BLACKHOLE, "spam@junk.com")) == 2
+    assert report.learned == 0  # our own move is not counted as training
+
+
+def test_restoring_from_trash_retrains(store):
+    sorter, mb = make(store, unsubscriber=RecordingUnsubscriber())
+    sorter.run_cycle()
+    uid = mb.deliver("INBOX", "oops@friend.com")
+    sorter.run_cycle()
+    mb.user_move("INBOX", uid, BLACKHOLE)
+    sorter.run_cycle()
+    (msg,) = mb.find(TRASH, "oops@friend.com")
+    mb.user_move(TRASH, msg.uid, "INBOX")
+    sorter.run_cycle()
+    assert sorter.folder_for("oops@friend.com") == "INBOX"
+
+
+def test_mail_blocked_by_rule_does_not_retrigger_unsubscribe(store):
+    unsub = RecordingUnsubscriber(status="failed")
+    sorter, mb = make(store, unsubscriber=unsub, trash=None)
+    sorter.run_cycle()
+    for _ in range(2):
+        uid = mb.deliver("INBOX", "spam@junk.com")
+        sorter.run_cycle()
+        # in this test the sender is already black-holed after the first round,
+        # so the second message lands in the black hole by rule, not by the user
+        if mb.folders["INBOX"].get(uid):
+            mb.user_move("INBOX", uid, BLACKHOLE)
+        sorter.run_cycle()
+    assert unsub.calls == ["spam@junk.com"]
+
+
+def test_blackhole_bootstrap_does_not_unsubscribe(store):
+    unsub = RecordingUnsubscriber()
+    sorter, mb = make(store, unsubscriber=unsub)
+    mb.deliver(BLACKHOLE, "old@spam.com")
+    sorter.run_cycle()
+    assert unsub.calls == []
+    assert sorter.folder_for("old@spam.com") == BLACKHOLE
+
+
+def test_stats_events_are_logged(store):
+    sorter, mb = make(store)
+    mb.deliver(LATER, "promo@shop.com")
+    sorter.run_cycle()
+    mb.deliver("INBOX", "promo@shop.com")
+    sorter.run_cycle()
+    totals = store.action_totals("test", 7)
+    assert totals["moved"] == 1 and totals["learned"] == 1
+    assert store.folder_counts("test", 7, ("moved",)) == [(LATER, 1)]

@@ -11,8 +11,9 @@ import threading
 
 from .config import Config, ConfigError, load_config
 from .db import Store
-from .mailbox import ImapMailbox
+from .mailbox import ImapMailbox, Reconnect
 from .sorter import Sorter
+from .unsubscribe import Unsubscriber
 
 log = logging.getLogger("inbox_sorter")
 
@@ -28,7 +29,8 @@ def run_account(config: Config, name: str, store: Store, stop: threading.Event, 
         try:
             mailbox = ImapMailbox(account)
             log.info("[%s] Connected to %s", name, account.host)
-            sorter = Sorter(account, mailbox, store, config.dry_run)
+            unsubscriber = Unsubscriber(account.smtp, account.username, config.dry_run)
+            sorter = Sorter(account, mailbox, store, config.dry_run, unsubscriber)
             sorter.apply_config_rules()
             backoff = 5
             while not stop.is_set():
@@ -38,6 +40,9 @@ def run_account(config: Config, name: str, store: Store, stop: threading.Event, 
                 # Wakes early when new mail arrives in the inbox (IMAP IDLE);
                 # otherwise rescans the training folders every scan_interval.
                 mailbox.wait_for_changes(account.inbox, config.scan_interval)
+        except Reconnect as exc:
+            log.debug("[%s] Reconnecting: %s", name, exc)
+            stop.wait(1)
         except Exception as exc:  # network errors, server hiccups, auth failures
             if once:
                 raise
@@ -54,6 +59,7 @@ def cmd_run(config: Config, args) -> int:
         config.dry_run = True
     store = Store(config.db_path)
     store.prune_filed()
+    store.prune_events()
     log.info(
         "Starting inbox-sorter for %d account(s)%s",
         len(config.accounts), " in DRY-RUN mode (nothing is moved)" if config.dry_run else "",
@@ -69,12 +75,30 @@ def cmd_run(config: Config, args) -> int:
         )
         for a in config.accounts
     ]
+    if config.web.enabled and not args.once:
+        threads.append(threading.Thread(target=_serve_web, args=(config, store), name="web", daemon=True))
     for t in threads:
         t.start()
     while any(t.is_alive() for t in threads) and not stop.is_set():
         for t in threads:
             t.join(timeout=1)
     log.info("Stopped")
+    return 0
+
+
+def _serve_web(config: Config, store: Store) -> None:
+    from .web import serve
+
+    try:
+        serve(config, store)
+    except Exception:
+        log.exception("Web UI stopped")
+
+
+def cmd_web(config: Config, args) -> int:
+    from .web import serve
+
+    serve(config, Store(config.db_path))
     return 0
 
 
@@ -121,6 +145,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--once", action="store_true", help="Run one cycle per account and exit")
     run.add_argument("--dry-run", action="store_true", help="Only log what would be moved")
 
+    sub.add_parser("web", help="Run only the web UI")
+
     folders = sub.add_parser("folders", help="List the folders on the IMAP server")
     folders.add_argument("--account")
 
@@ -150,5 +176,5 @@ def main(argv: list[str] | None = None) -> int:
         level=config.log_level,
         format="%(asctime)s %(levelname)-7s %(message)s",
     )
-    handlers = {"run": cmd_run, "folders": cmd_folders, "rules": cmd_rules}
+    handlers = {"run": cmd_run, "web": cmd_web, "folders": cmd_folders, "rules": cmd_rules}
     return handlers[args.cmd](config, args)

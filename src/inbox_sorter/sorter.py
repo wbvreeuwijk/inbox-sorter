@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from . import db
 from .config import AccountConfig
 from .db import Store
 from .mailbox import Mailbox, Message
+from .unsubscribe import Result
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +29,7 @@ class CycleReport:
     learned: int = 0
     moved: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     moved_back: int = 0
+    unsubscribed: int = 0
 
     @property
     def total_moved(self) -> int:
@@ -33,11 +37,19 @@ class CycleReport:
 
 
 class Sorter:
-    def __init__(self, account: AccountConfig, mailbox: Mailbox, store: Store, dry_run: bool):
+    def __init__(
+        self,
+        account: AccountConfig,
+        mailbox: Mailbox,
+        store: Store,
+        dry_run: bool,
+        unsubscriber: Callable[[Message], Result] | None = None,
+    ):
         self.account = account
         self.mailbox = mailbox
         self.store = store
         self.dry_run = dry_run
+        self.unsubscriber = unsubscriber
         self.name = account.name
 
     # --- rules -----------------------------------------------------------
@@ -60,6 +72,13 @@ class Sorter:
                 return rule.folder
         return None
 
+    def destination(self, rule_folder: str) -> str:
+        """Black-holed mail goes to the trash when a trash folder is set."""
+        acct = self.account
+        if rule_folder == acct.blackhole_folder and acct.trash_folder:
+            return acct.trash_folder
+        return rule_folder
+
     def _learn(self, msg: Message, folder: str, source: str, overwrite: bool = True) -> bool:
         if not msg.sender:
             return False
@@ -68,6 +87,7 @@ class Sorter:
         changed = self.store.set_rule(self.name, "sender", msg.sender, folder, source)
         if changed:
             log.info("[%s] Learned (%s): %s -> %s", self.name, source, msg.sender, folder)
+            self.store.log_event(self.name, db.LEARNED, msg.sender, folder, source)
         return changed
 
     # --- folder state ----------------------------------------------------
@@ -93,8 +113,7 @@ class Sorter:
         last_uid = state[1]
         if uidnext - 1 <= last_uid:
             return [], False
-        messages = self.mailbox.fetch_after(folder, last_uid)
-        return messages, False
+        return self.mailbox.fetch_after(folder, last_uid), False
 
     def _commit(self, folder: str, messages: list[Message]) -> None:
         if not messages:
@@ -105,7 +124,7 @@ class Sorter:
     # --- one cycle -------------------------------------------------------
 
     def scan_training_folders(self, report: CycleReport) -> None:
-        for folder in self.account.training_folders:
+        for folder in self.account.watched_folders:
             messages, bootstrap = self._new_messages(folder, self.account.bootstrap_limit)
             if bootstrap:
                 log.info(
@@ -117,6 +136,7 @@ class Sorter:
                     if self._learn(msg, folder, "bootstrap", overwrite=False):
                         report.learned += 1
                 continue
+            user_moved = []
             for msg in messages:
                 if msg.message_id and self.store.get_filed_folder(self.name, msg.message_id) == folder:
                     continue  # we put it there ourselves
@@ -124,7 +144,41 @@ class Sorter:
                     report.learned += 1
                 if msg.message_id:
                     self.store.forget_filed(self.name, msg.message_id)
+                user_moved.append(msg)
+            if folder == self.account.blackhole_folder and user_moved:
+                self._handle_blackhole(folder, user_moved, report)
             self._commit(folder, messages)
+
+    def _handle_blackhole(self, folder: str, messages: list[Message], report: CycleReport) -> None:
+        """Unsubscribe from each newly black-holed sender, then trash the messages."""
+        if self.account.unsubscribe and self.unsubscriber:
+            done: set[str] = set()
+            for msg in messages:
+                if not msg.sender or msg.sender in done:
+                    continue
+                done.add(msg.sender)
+                if self.store.has_unsubscribed(self.name, msg.sender):
+                    continue
+                result = self.unsubscriber(msg)
+                log.info(
+                    "[%s] Unsubscribe %s via %s: %s %s",
+                    self.name, msg.sender, result.method or "-", result.status, result.detail,
+                )
+                self.store.record_unsubscribe(
+                    self.name, msg.sender, result.method, result.target, result.status, result.detail
+                )
+                self.store.log_event(
+                    self.name, db.UNSUBSCRIBED, msg.sender, folder, f"{result.method} {result.status}"
+                )
+                if result.status == "ok":
+                    report.unsubscribed += 1
+
+        trash = self.account.trash_folder
+        if trash and not self.dry_run:
+            self.mailbox.move(folder, [m.uid for m in messages], trash)
+            for msg in messages:
+                if msg.message_id:
+                    self.store.record_filed(self.name, msg.message_id, msg.sender, trash)
 
     def sort_inbox(self, report: CycleReport) -> None:
         inbox = self.account.inbox
@@ -137,13 +191,16 @@ class Sorter:
                 log.info("[%s] %s moved back to the inbox from %s", self.name, msg.sender, filed_to)
                 self._learn(msg, inbox, "trained")
                 self.store.forget_filed(self.name, msg.message_id)
+                self.store.log_event(self.name, db.MOVED_BACK, msg.sender, filed_to)
                 report.moved_back += 1
                 continue
-            dest = self.folder_for(msg.sender)
-            if dest and dest != inbox:
-                to_move[dest].append(msg)
+            rule_folder = self.folder_for(msg.sender)
+            if rule_folder and rule_folder != inbox:
+                to_move[rule_folder].append(msg)
 
-        for dest, batch in to_move.items():
+        for rule_folder, batch in to_move.items():
+            dest = self.destination(rule_folder)
+            action = db.TRASHED if rule_folder == self.account.blackhole_folder else db.MOVED
             for msg in batch:
                 log.info(
                     "[%s] %s %s -> %s: %s",
@@ -156,16 +213,17 @@ class Sorter:
             for msg in batch:
                 if msg.message_id:
                     self.store.record_filed(self.name, msg.message_id, msg.sender, dest)
-            report.moved[dest] += len(batch)
+                self.store.log_event(self.name, action, msg.sender, rule_folder)
+            report.moved[rule_folder] += len(batch)
         self._commit(inbox, messages)
 
     def run_cycle(self) -> CycleReport:
         report = CycleReport()
         self.scan_training_folders(report)
         self.sort_inbox(report)
-        if report.learned or report.total_moved or report.moved_back:
+        if report.learned or report.total_moved or report.moved_back or report.unsubscribed:
             log.info(
-                "[%s] Cycle: learned %d, moved %d, moved back %d",
-                self.name, report.learned, report.total_moved, report.moved_back,
+                "[%s] Cycle: learned %d, moved %d, moved back %d, unsubscribed %d",
+                self.name, report.learned, report.total_moved, report.moved_back, report.unsubscribed,
             )
         return report

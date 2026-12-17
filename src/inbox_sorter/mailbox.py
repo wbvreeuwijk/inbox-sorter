@@ -6,15 +6,18 @@ import logging
 import ssl as ssl_lib
 from dataclasses import dataclass
 from email.header import decode_header, make_header
+from email.parser import BytesHeaderParser
 from typing import Protocol
 
 from imapclient import IMAPClient
+from imapclient.exceptions import IMAPClientError
 
 from .config import AccountConfig
 
 log = logging.getLogger(__name__)
 
 FETCH_BATCH = 200
+UNSUB_FIELDS = b"BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)]"
 
 
 @dataclass(frozen=True)
@@ -23,6 +26,12 @@ class Message:
     sender: str  # lower-cased address, "" if unknown
     message_id: str  # "" if the message has none
     subject: str = ""
+    list_unsubscribe: str = ""
+    list_unsubscribe_post: str = ""
+
+
+class Reconnect(Exception):
+    """The connection is in an unknown state; reconnect without backing off."""
 
 
 class Mailbox(Protocol):
@@ -64,6 +73,19 @@ def _sender(envelope) -> str:
     return ""
 
 
+def _unsub_headers(item: dict) -> tuple[str, str]:
+    raw = next((v for k, v in item.items() if k.startswith(b"BODY[")), None)
+    if not raw:
+        return "", ""
+    headers = BytesHeaderParser().parsebytes(raw)
+
+    def get(name: str) -> str:
+        value = headers.get(name, "")
+        return " ".join(str(value).split())
+
+    return get("List-Unsubscribe"), get("List-Unsubscribe-Post")
+
+
 class ImapMailbox:
     def __init__(self, account: AccountConfig, timeout: int = 60):
         self.account = account
@@ -100,17 +122,21 @@ class ImapMailbox:
         messages: list[Message] = []
         for start in range(0, len(uids), FETCH_BATCH):
             batch = uids[start : start + FETCH_BATCH]
-            data = self.client.fetch(batch, ["ENVELOPE"])
+            data = self.client.fetch(batch, [b"ENVELOPE", UNSUB_FIELDS])
             for uid in batch:
-                env = data.get(uid, {}).get(b"ENVELOPE")
+                item = data.get(uid, {})
+                env = item.get(b"ENVELOPE")
                 if env is None:
                     continue
+                unsub, unsub_post = _unsub_headers(item)
                 messages.append(
                     Message(
                         uid=uid,
                         sender=_sender(env),
                         message_id=_decode(env.message_id).strip(),
                         subject=_decode(env.subject),
+                        list_unsubscribe=unsub,
+                        list_unsubscribe_post=unsub_post,
                     )
                 )
         return messages
@@ -139,7 +165,13 @@ class ImapMailbox:
             time.sleep(timeout)
             return
         self._select(folder, readonly=True)
-        self.client.idle()
+        self.client.noop()  # drain pending untagged responses before IDLE
+        try:
+            self.client.idle()
+        except IMAPClientError as exc:
+            # Some servers send an update (e.g. "* 3 EXISTS") before accepting
+            # IDLE. Something changed anyway, so start over on a clean connection.
+            raise Reconnect(str(exc)) from exc
         try:
             self.client.idle_check(timeout=timeout)
         finally:

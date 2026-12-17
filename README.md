@@ -9,6 +9,8 @@ A small self-hosted replacement for Sanebox's "train by moving" sorting. It work
 - **New mail.** The sorter watches the inbox with IMAP IDLE and moves mail from known senders right away. Mail from unknown senders stays in the inbox.
 - **Starting from Sanebox.** Sanebox has no export, so on first start the sorter reads the newest messages already in your training folders (up to `bootstrap_limit` per folder) and seeds rules from them. Existing inbox mail is never touched.
 - **Rules.** Learned rules are per sender address. You can also add fixed sender or domain rules in the config or with the CLI. A sender rule beats a domain rule, and a domain rule covers subdomains.
+- **One-click unsubscribe.** Moving a message into the black-hole folder (for example `@SaneBlackHole`) blocks the sender, so their future mail goes straight to the trash. The sorter also unsubscribes, using the message's `List-Unsubscribe` header: a one-click HTTPS request (RFC 8058) when the sender supports it, otherwise an unsubscribe email if you've configured SMTP. When a sender only offers a web page, the web UI lists the link so you can finish it yourself. Restoring a message from the trash to the inbox unblocks the sender.
+- **Web UI.** Browse, add, change and delete rules, see how much was filed per day and per folder, how often you moved something back, and the unsubscribe log. It runs on port 8080 with a basic-auth login.
 - **Dry run.** The default config logs what it would move without moving anything. Training still happens, so you can run it next to Sanebox and compare.
 
 State (rules, folder positions, recently filed messages) is kept in a SQLite file in the data folder.
@@ -35,7 +37,11 @@ docker compose run --rm inbox-sorter rules add --account personal --domain shop.
 docker compose run --rm inbox-sorter rules remove --account personal --sender someone@shop.com
 ```
 
-When the dry-run logs look right, set `dry_run: false` in `data/config.yaml` and restart with `docker compose restart`. Turn off Sanebox for the account at the same time, so the two don't fight over the same folders.
+Open the web UI at `http://<your-pi>:8080` and log in with `admin` and the `WEB_PASSWORD` from `.env`.
+
+When the dry-run logs look right, set `dry_run: false` in `data/config.yaml` and restart with `docker compose restart`. Turn off Sanebox for the account at the same time, so the two don't fight over the same folders. In dry-run mode nothing is unsubscribed either.
+
+Rules in the config file are re-applied on every start, so change those in the config rather than in the web UI.
 
 ## Development
 

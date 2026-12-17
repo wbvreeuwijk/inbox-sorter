@@ -13,6 +13,14 @@ log_level: INFO
 # Where the SQLite database is kept. Defaults to the folder of this file.
 data_dir: /data
 
+# Web UI for editing rules and viewing statistics (http://<pi-address>:8080).
+# Basic-auth login; leave the password unset only on a network you trust.
+web:
+  enabled: true
+  port: 8080
+  username: admin
+  password_env: WEB_PASSWORD
+
 accounts:
   - name: personal
     host: imap.example.com
@@ -35,6 +43,22 @@ accounts:
     # On first start, rules are seeded from up to this many of the newest
     # messages already in each training folder (your existing Sanebox sorting).
     bootstrap_limit: 1000
+
+    # One-click unsubscribe. Moving a message here blocks the sender: their
+    # future mail goes straight to trash_folder, and the sorter unsubscribes
+    # using the message's List-Unsubscribe header. Leave trash_folder out to
+    # keep black-holed mail in the black-hole folder instead.
+    blackhole_folder: "@SaneBlackHole"
+    trash_folder: Trash
+    unsubscribe: true
+
+    # Optional: needed only for senders that offer unsubscribe by email
+    # rather than a one-click link. Username and password default to the
+    # IMAP ones above.
+    # smtp:
+    #   host: smtp.example.com
+    #   port: 465
+    #   ssl: true
 
     # Optional fixed rules. A sender rule beats a domain rule; a domain rule
     # also covers subdomains. These are re-applied on every start.

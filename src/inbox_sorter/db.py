@@ -34,7 +34,36 @@ CREATE TABLE IF NOT EXISTS filed (
     filed_at   TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (account, message_id)
 );
+
+CREATE TABLE IF NOT EXISTS events (
+    id      INTEGER PRIMARY KEY,
+    account TEXT NOT NULL,
+    ts      TEXT NOT NULL DEFAULT (datetime('now')),
+    action  TEXT NOT NULL,
+    sender  TEXT NOT NULL DEFAULT '',
+    folder  TEXT NOT NULL DEFAULT '',
+    detail  TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS events_account_ts ON events (account, ts);
+
+CREATE TABLE IF NOT EXISTS unsubscribes (
+    id      INTEGER PRIMARY KEY,
+    account TEXT NOT NULL,
+    ts      TEXT NOT NULL DEFAULT (datetime('now')),
+    sender  TEXT NOT NULL,
+    method  TEXT NOT NULL,
+    target  TEXT NOT NULL DEFAULT '',
+    status  TEXT NOT NULL,
+    detail  TEXT NOT NULL DEFAULT ''
+);
 """
+
+# Event actions
+MOVED = "moved"            # filed out of the inbox by a rule
+TRASHED = "trashed"        # sent to trash by a black-hole rule
+LEARNED = "learned"        # rule learned from the user moving a message
+MOVED_BACK = "moved_back"  # the user undid one of our moves
+UNSUBSCRIBED = "unsubscribe"
 
 
 @dataclass(frozen=True)
@@ -55,6 +84,8 @@ class Store:
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.Lock()
         with self._lock, self._conn:
+            if str(path) != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(SCHEMA)
 
     def close(self) -> None:
@@ -98,16 +129,34 @@ class Store:
             ).fetchone()
         return Rule(**dict(row)) if row else None
 
-    def list_rules(self, account: str | None = None) -> list[Rule]:
-        query = "SELECT * FROM rules"
-        args: tuple = ()
+    def list_rules(
+        self, account: str | None = None, folder: str | None = None, search: str | None = None
+    ) -> list[Rule]:
+        where, args = [], []
         if account:
-            query += " WHERE account=?"
-            args = (account,)
+            where.append("account=?")
+            args.append(account)
+        if folder:
+            where.append("folder=?")
+            args.append(folder)
+        if search:
+            where.append("value LIKE ?")
+            args.append(f"%{search.lower()}%")
+        query = "SELECT * FROM rules"
+        if where:
+            query += " WHERE " + " AND ".join(where)
         query += " ORDER BY account, folder, kind, value"
         with self._lock:
             rows = self._conn.execute(query, args).fetchall()
         return [Rule(**dict(r)) for r in rows]
+
+    def rule_counts(self, account: str) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT folder, COUNT(*) AS n FROM rules WHERE account=? GROUP BY folder ORDER BY n DESC",
+                (account,),
+            ).fetchall()
+        return {r["folder"]: r["n"] for r in rows}
 
     # --- folder state ----------------------------------------------------
 
@@ -161,3 +210,92 @@ class Store:
             self._conn.execute(
                 "DELETE FROM filed WHERE filed_at < datetime('now', ?)", (f"-{days} days",)
             )
+
+    # --- events and statistics ------------------------------------------
+
+    def log_event(self, account: str, action: str, sender: str = "", folder: str = "", detail: str = "") -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO events (account, action, sender, folder, detail) VALUES (?, ?, ?, ?, ?)",
+                (account, action, sender, folder, detail),
+            )
+
+    def recent_events(self, account: str, limit: int = 200) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM events WHERE account=? ORDER BY id DESC LIMIT ?", (account, limit)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def action_totals(self, account: str, days: int) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT action, COUNT(*) AS n FROM events
+                   WHERE account=? AND ts >= datetime('now', ?) GROUP BY action""",
+                (account, f"-{days} days"),
+            ).fetchall()
+        return {r["action"]: r["n"] for r in rows}
+
+    def daily_counts(self, account: str, days: int, actions: tuple[str, ...]) -> dict[str, int]:
+        marks = ",".join("?" * len(actions))
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT date(ts) AS day, COUNT(*) AS n FROM events
+                    WHERE account=? AND action IN ({marks}) AND ts >= datetime('now', ?)
+                    GROUP BY day""",
+                (account, *actions, f"-{days} days"),
+            ).fetchall()
+        return {r["day"]: r["n"] for r in rows}
+
+    def folder_counts(self, account: str, days: int, actions: tuple[str, ...]) -> list[tuple[str, int]]:
+        marks = ",".join("?" * len(actions))
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT folder, COUNT(*) AS n FROM events
+                    WHERE account=? AND action IN ({marks}) AND ts >= datetime('now', ?)
+                    GROUP BY folder ORDER BY n DESC""",
+                (account, *actions, f"-{days} days"),
+            ).fetchall()
+        return [(r["folder"], r["n"]) for r in rows]
+
+    def top_senders(self, account: str, days: int, actions: tuple[str, ...], limit: int = 15) -> list[dict]:
+        marks = ",".join("?" * len(actions))
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT sender, folder, COUNT(*) AS n FROM events
+                    WHERE account=? AND action IN ({marks}) AND ts >= datetime('now', ?)
+                    GROUP BY sender, folder ORDER BY n DESC LIMIT ?""",
+                (account, *actions, f"-{days} days", limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def prune_events(self, days: int = 400) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM events WHERE ts < datetime('now', ?)", (f"-{days} days",))
+
+    # --- unsubscribes ----------------------------------------------------
+
+    def record_unsubscribe(
+        self, account: str, sender: str, method: str, target: str, status: str, detail: str = ""
+    ) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO unsubscribes (account, sender, method, target, status, detail)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (account, sender, method, target, status, detail),
+            )
+
+    def has_unsubscribed(self, account: str, sender: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM unsubscribes WHERE account=? AND sender=? AND status='ok' LIMIT 1",
+                (account, sender),
+            ).fetchone()
+        return row is not None
+
+    def list_unsubscribes(self, account: str, limit: int = 500) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM unsubscribes WHERE account=? ORDER BY id DESC LIMIT ?", (account, limit)
+            ).fetchall()
+        return [dict(r) for r in rows]

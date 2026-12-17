@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}inbox-sorter{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header>
+  <span class="brand">inbox-sorter</span>
+  <nav>
+    {% set here = request.endpoint %}
+    <a href="{{ url_for('dashboard', account=account) }}" class="{{ 'active' if here == 'dashboard' }}">Statistics</a>
+    <a href="{{ url_for('rules', account=account) }}" class="{{ 'active' if here == 'rules' }}">Rules</a>
+    <a href="{{ url_for('unsubscribes', account=account) }}" class="{{ 'active' if here == 'unsubscribes' }}">Unsubscribes</a>
+    <a href="{{ url_for('activity', account=account) }}" class="{{ 'active' if here == 'activity' }}">Activity</a>
+  </nav>
+  {% if accounts|length > 1 %}
+  <form method="get">
+    <select name="account" onchange="this.form.submit()" aria-label="Account">
+      {% for a in accounts %}<option {{ 'selected' if a == account }}>{{ a }}</option>{% endfor %}
+    </select>
+  </form>
+  {% endif %}
+</header>
+<main>
+  {% if dry_run %}
+  <div class="banner">Dry-run mode: the sorter logs what it would do but doesn't move mail or unsubscribe. Set <code>dry_run: false</code> to go live.</div>
+  {% endif %}
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% for cat, msg in messages %}<div class="flash {{ cat }}">{{ msg }}</div>{% endfor %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>

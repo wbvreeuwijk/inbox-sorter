@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}Unsubscribes · inbox-sorter{% endblock %}
+{% block content %}
+<h1>Unsubscribes</h1>
+<div class="card">
+  <p class="muted" style="margin-top:0">When you move a message into the black-hole folder, the sorter blocks the sender and tries to unsubscribe.
+    Some senders only offer a web page; those are marked <span class="pill manual">manual</span> and you can finish them with the link.</p>
+  <table>
+    <tr><th>When</th><th>Sender</th><th>Method</th><th>Status</th><th>Details</th></tr>
+    {% for u in items %}
+    <tr>
+      <td class="muted">{{ u.ts[:16] }}</td>
+      <td>{{ u.sender }}</td>
+      <td>{{ u.method or '-' }}</td>
+      <td><span class="pill {{ u.status }}">{{ u.status }}</span></td>
+      <td>{% if u.status == 'manual' %}<a href="{{ u.target }}" target="_blank" rel="noopener noreferrer">Open unsubscribe page</a>{% else %}<span class="muted">{{ u.detail }}</span>{% endif %}</td>
+    </tr>
+    {% else %}
+    <tr><td colspan="5" class="muted">No unsubscribes yet.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}

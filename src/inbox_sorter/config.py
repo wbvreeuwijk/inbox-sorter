@@ -21,6 +21,25 @@ class ManualRule:
 
 
 @dataclass
+class SmtpConfig:
+    host: str
+    username: str
+    password: str
+    port: int = 465
+    ssl: bool = True
+    starttls: bool = False
+
+
+@dataclass
+class WebConfig:
+    enabled: bool = True
+    host: str = "0.0.0.0"
+    port: int = 8080
+    username: str = "admin"
+    password: str | None = None
+
+
+@dataclass
 class AccountConfig:
     name: str
     host: str
@@ -33,6 +52,24 @@ class AccountConfig:
     training_folders: list[str] = field(default_factory=list)
     bootstrap_limit: int = 1000
     rules: list[ManualRule] = field(default_factory=list)
+    # Moving mail here blocks the sender and unsubscribes where possible.
+    blackhole_folder: str | None = None
+    # Where black-holed mail ends up. Without it, mail stays in blackhole_folder.
+    trash_folder: str | None = None
+    unsubscribe: bool = True
+    smtp: SmtpConfig | None = None
+
+    @property
+    def watched_folders(self) -> list[str]:
+        folders = list(self.training_folders)
+        if self.blackhole_folder and self.blackhole_folder not in folders:
+            folders.append(self.blackhole_folder)
+        return folders
+
+    @property
+    def target_folders(self) -> list[str]:
+        """Every folder a rule may point at."""
+        return [self.inbox] + self.watched_folders
 
 
 @dataclass
@@ -42,6 +79,7 @@ class Config:
     dry_run: bool = True
     scan_interval: int = 120
     log_level: str = "INFO"
+    web: WebConfig = field(default_factory=WebConfig)
 
     @property
     def db_path(self) -> Path:
@@ -54,7 +92,7 @@ class Config:
         raise ConfigError(f"No account named {name!r} in the config")
 
 
-def _resolve_password(raw: dict, name: str) -> str:
+def _resolve_password(raw: dict, name: str, required: bool = True) -> str | None:
     if raw.get("password_file"):
         return Path(raw["password_file"]).read_text().strip()
     if raw.get("password_env"):
@@ -66,6 +104,8 @@ def _resolve_password(raw: dict, name: str) -> str:
         return value
     if raw.get("password"):
         return str(raw["password"])
+    if not required:
+        return None
     raise ConfigError(
         f"Account {name!r}: set one of password_env, password_file or password"
     )
@@ -86,6 +126,32 @@ def _parse_rule(raw: dict, account: str) -> ManualRule:
     )
 
 
+def _parse_smtp(raw: dict | None, account: dict, password: str) -> SmtpConfig | None:
+    if not raw:
+        return None
+    if not raw.get("host"):
+        raise ConfigError(f"Account {account['name']!r}: smtp needs a host")
+    return SmtpConfig(
+        host=raw["host"],
+        port=int(raw.get("port", 465)),
+        ssl=bool(raw.get("ssl", True)),
+        starttls=bool(raw.get("starttls", False)),
+        username=raw.get("username", account["username"]),
+        password=_resolve_password(raw, account["name"], required=False) or password,
+    )
+
+
+def _parse_web(raw: dict | None) -> WebConfig:
+    raw = raw or {}
+    return WebConfig(
+        enabled=bool(raw.get("enabled", True)),
+        host=str(raw.get("host", "0.0.0.0")),
+        port=int(raw.get("port", 8080)),
+        username=str(raw.get("username", "admin")),
+        password=_resolve_password(raw, "web", required=False),
+    )
+
+
 def load_config(path: str | Path) -> Config:
     path = Path(path)
     if not path.exists():
@@ -98,12 +164,13 @@ def load_config(path: str | Path) -> Config:
         for key in ("name", "host", "username"):
             if not item.get(key):
                 raise ConfigError(f"Every account needs a {key!r} (account: {name!r})")
+        password = _resolve_password(item, name)
         accounts.append(
             AccountConfig(
                 name=name,
                 host=item["host"],
                 username=item["username"],
-                password=_resolve_password(item, name),
+                password=password,
                 port=int(item.get("port", 993)),
                 ssl=bool(item.get("ssl", True)),
                 starttls=bool(item.get("starttls", False)),
@@ -111,6 +178,10 @@ def load_config(path: str | Path) -> Config:
                 training_folders=list(item.get("training_folders") or []),
                 bootstrap_limit=int(item.get("bootstrap_limit", 1000)),
                 rules=[_parse_rule(r, name) for r in item.get("rules") or []],
+                blackhole_folder=item.get("blackhole_folder"),
+                trash_folder=item.get("trash_folder"),
+                unsubscribe=bool(item.get("unsubscribe", True)),
+                smtp=_parse_smtp(item.get("smtp"), item, password),
             )
         )
     if not accounts:
@@ -130,4 +201,5 @@ def load_config(path: str | Path) -> Config:
         dry_run=dry_run,
         scan_interval=int(raw.get("scan_interval", 120)),
         log_level=str(raw.get("log_level", "INFO")).upper(),
+        web=_parse_web(raw.get("web")),
     )

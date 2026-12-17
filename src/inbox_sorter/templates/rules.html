@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% block title %}Rules · inbox-sorter{% endblock %}
+{% block content %}
+<h1>Rules</h1>
+
+<div class="card">
+  <h2>Add a rule</h2>
+  <form method="post" class="inline" action="{{ url_for('rules_post') }}">
+    <input type="hidden" name="account" value="{{ account }}">
+    <input type="hidden" name="action" value="add">
+    <select name="kind" aria-label="Rule type"><option value="sender">Sender</option><option value="domain">Domain</option></select>
+    <input name="value" placeholder="news@example.com or example.com" size="32" required aria-label="Sender or domain">
+    <span class="muted">goes to</span>
+    <select name="folder" aria-label="Folder">{% for f in folders %}<option>{{ f }}</option>{% endfor %}</select>
+    <button class="primary">Add</button>
+  </form>
+  <p class="muted" style="margin:8px 0 0">A sender rule beats a domain rule. A domain rule also covers its subdomains.
+    {% if blackhole %}Rules pointing at {{ blackhole }} send mail to the trash.{% endif %}</p>
+</div>
+
+<div class="card">
+  <form method="get" class="toolbar">
+    <input type="hidden" name="account" value="{{ account }}">
+    <input name="q" value="{{ q }}" placeholder="Search senders and domains" size="28" aria-label="Search">
+    <select name="folder" aria-label="Filter by folder"><option value="">All folders</option>
+      {% for f in folders %}<option {{ 'selected' if f == folder }}>{{ f }}</option>{% endfor %}</select>
+    <button>Filter</button>
+    <span class="muted" style="margin-left:auto">{{ rules|length }} rule{{ '' if rules|length == 1 else 's' }}</span>
+  </form>
+  <table>
+    <tr><th>Sender or domain</th><th>Type</th><th>Folder</th><th>Source</th><th>Updated</th><th></th></tr>
+    {% for r in rules %}
+    <tr>
+      <td>{{ r.value }}</td>
+      <td class="muted">{{ r.kind }}</td>
+      <td>
+        <form method="post" class="inline" action="{{ url_for('rules_post') }}">
+          <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="action" value="update">
+          <input type="hidden" name="kind" value="{{ r.kind }}"><input type="hidden" name="value" value="{{ r.value }}">
+          <input type="hidden" name="f" value="{{ folder or '' }}"><input type="hidden" name="q" value="{{ q }}">
+          <select name="folder" onchange="this.form.submit()" aria-label="Folder for {{ r.value }}">
+            {% for f in folders %}<option {{ 'selected' if f == r.folder }}>{{ f }}</option>{% endfor %}
+            {% if r.folder not in folders %}<option selected>{{ r.folder }}</option>{% endif %}
+          </select>
+        </form>
+      </td>
+      <td class="muted">{{ r.source }}</td>
+      <td class="muted">{{ r.updated_at[:16] }}</td>
+      <td>
+        <form method="post" class="inline" action="{{ url_for('rules_post') }}">
+          <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="action" value="delete">
+          <input type="hidden" name="kind" value="{{ r.kind }}"><input type="hidden" name="value" value="{{ r.value }}">
+          <input type="hidden" name="f" value="{{ folder or '' }}"><input type="hidden" name="q" value="{{ q }}">
+          <button class="link" title="Delete rule">Delete</button>
+        </form>
+      </td>
+    </tr>
+    {% else %}
+    <tr><td colspan="6" class="muted">No rules match.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}

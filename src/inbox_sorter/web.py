@@ -1,0 +1,169 @@
+"""A small web UI for editing rules and looking at statistics."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hmac
+import logging
+import secrets
+from urllib.parse import urlsplit
+
+from flask import Flask, Response, abort, flash, redirect, render_template, request, url_for
+
+from . import db
+from .config import Config
+from .db import Store
+
+log = logging.getLogger(__name__)
+
+PERIODS = (7, 30, 90)
+FILED = (db.MOVED, db.TRASHED)
+
+
+def daily_series(counts: dict[str, int], days: int) -> list[dict]:
+    today = dt.datetime.now(dt.timezone.utc).date()
+    series = []
+    for offset in range(days - 1, -1, -1):
+        day = today - dt.timedelta(days=offset)
+        series.append({"day": day.isoformat(), "label": day.strftime("%d %b"), "n": counts.get(day.isoformat(), 0)})
+    return series
+
+
+def create_app(config: Config, store: Store) -> Flask:
+    app = Flask(__name__)
+    # Only used to sign flash messages; a per-process key is fine.
+    app.secret_key = secrets.token_bytes(32)
+    web = config.web
+    names = [a.name for a in config.accounts]
+
+    @app.before_request
+    def guard() -> Response | None:
+        if request.path == "/healthz":
+            return None
+        if web.password:
+            auth = request.authorization
+            ok = (
+                auth is not None
+                and hmac.compare_digest(auth.username or "", web.username)
+                and hmac.compare_digest(auth.password or "", web.password)
+            )
+            if not ok:
+                return Response(
+                    "Login required", 401, {"WWW-Authenticate": 'Basic realm="inbox-sorter"'}
+                )
+        if request.method == "POST":
+            # Block cross-site form posts: the browser must say the form came from here.
+            source = request.headers.get("Origin") or request.headers.get("Referer")
+            if not source or urlsplit(source).netloc != request.host:
+                abort(403)
+        return None
+
+    def current_account() -> str:
+        name = request.values.get("account") or names[0]
+        if name not in names:
+            abort(404)
+        return name
+
+    @app.context_processor
+    def globals_() -> dict:
+        return {"accounts": names, "dry_run": config.dry_run}
+
+    @app.get("/healthz")
+    def healthz():
+        return {"ok": True}
+
+    @app.get("/")
+    def dashboard():
+        account = current_account()
+        days = request.args.get("days", 30, type=int)
+        if days not in PERIODS:
+            days = 30
+        totals = store.action_totals(account, days)
+        filed = totals.get(db.MOVED, 0) + totals.get(db.TRASHED, 0)
+        moved_back = totals.get(db.MOVED_BACK, 0)
+        series = daily_series(store.daily_counts(account, days, FILED), days)
+        folders = store.folder_counts(account, days, FILED)
+        rule_counts = store.rule_counts(account)
+        return render_template(
+            "dashboard.html",
+            account=account,
+            days=days,
+            periods=PERIODS,
+            filed=filed,
+            moved_back=moved_back,
+            accuracy=(1 - moved_back / filed) if filed else None,
+            learned=totals.get(db.LEARNED, 0),
+            unsubscribed=totals.get(db.UNSUBSCRIBED, 0),
+            series=series,
+            series_max=max([s["n"] for s in series] + [1]),
+            folders=folders,
+            folders_max=max([n for _, n in folders] + [1]),
+            top_senders=store.top_senders(account, days, FILED),
+            rule_counts=rule_counts,
+            rule_total=sum(rule_counts.values()),
+        )
+
+    @app.get("/rules")
+    def rules():
+        account = current_account()
+        folder = request.args.get("folder") or None
+        q = (request.args.get("q") or "").strip() or None
+        acct = config.account(account)
+        items = store.list_rules(account, folder, q)
+        return render_template(
+            "rules.html",
+            account=account,
+            folder=folder,
+            q=q or "",
+            rules=items,
+            folders=acct.target_folders,
+            blackhole=acct.blackhole_folder,
+        )
+
+    @app.post("/rules")
+    def rules_post():
+        account = current_account()
+        acct = config.account(account)
+        action = request.form.get("action")
+        kind = request.form.get("kind")
+        value = (request.form.get("value") or "").strip().lower().lstrip("@")
+        folder = request.form.get("folder")
+        if kind not in ("sender", "domain") or not value:
+            flash("Enter a sender address or a domain.", "error")
+        elif kind == "sender" and "@" not in value:
+            flash(f"{value!r} is not an email address. Use a domain rule for whole domains.", "error")
+        elif action in ("add", "update"):
+            if folder not in acct.target_folders:
+                abort(400)
+            store.set_rule(account, kind, value, folder, "manual")
+            flash(f"{kind.capitalize()} {value} now goes to {folder}.", "ok")
+        elif action == "delete":
+            if store.delete_rule(account, kind, value):
+                flash(f"Removed the rule for {value}.", "ok")
+        else:
+            abort(400)
+        back = {k: v for k, v in (("folder", request.form.get("f")), ("q", request.form.get("q"))) if v}
+        return redirect(url_for("rules", account=account, **back))
+
+    @app.get("/unsubscribes")
+    def unsubscribes():
+        account = current_account()
+        return render_template(
+            "unsubscribes.html", account=account, items=store.list_unsubscribes(account)
+        )
+
+    @app.get("/activity")
+    def activity():
+        account = current_account()
+        return render_template("activity.html", account=account, events=store.recent_events(account))
+
+    return app
+
+
+def serve(config: Config, store: Store) -> None:
+    from waitress import serve as waitress_serve
+
+    if not config.web.password:
+        log.warning("Web UI has no password set; anyone on your network can change rules")
+    log.info("Web UI on http://%s:%d", config.web.host, config.web.port)
+    waitress_serve(create_app(config, store), host=config.web.host, port=config.web.port, threads=4, _quiet=True)
