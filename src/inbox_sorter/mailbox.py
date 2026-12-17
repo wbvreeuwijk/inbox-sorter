@@ -1,0 +1,152 @@
+"""A small mailbox interface and its IMAP implementation."""
+
+from __future__ import annotations
+
+import logging
+import ssl as ssl_lib
+from dataclasses import dataclass
+from email.header import decode_header, make_header
+from typing import Protocol
+
+from imapclient import IMAPClient
+
+from .config import AccountConfig
+
+log = logging.getLogger(__name__)
+
+FETCH_BATCH = 200
+
+
+@dataclass(frozen=True)
+class Message:
+    uid: int
+    sender: str  # lower-cased address, "" if unknown
+    message_id: str  # "" if the message has none
+    subject: str = ""
+
+
+class Mailbox(Protocol):
+    def folder_status(self, folder: str) -> tuple[int, int]:
+        """Return (uidvalidity, uidnext) for a folder."""
+
+    def fetch_after(self, folder: str, after_uid: int, limit: int | None = None) -> list[Message]:
+        """Return messages with UID > after_uid, oldest first.
+
+        With a limit, return only the newest `limit` of them.
+        """
+
+    def move(self, folder: str, uids: list[int], dest: str) -> None:
+        """Move messages from one folder to another."""
+
+    def list_folders(self) -> list[str]: ...
+
+    def wait_for_changes(self, folder: str, timeout: int) -> None:
+        """Block until the folder changes or the timeout passes."""
+
+    def close(self) -> None: ...
+
+
+def _decode(value: bytes | None) -> str:
+    if not value:
+        return ""
+    text = value.decode("utf-8", errors="replace")
+    try:
+        return str(make_header(decode_header(text)))
+    except Exception:
+        return text
+
+
+def _sender(envelope) -> str:
+    addrs = envelope.from_ or envelope.sender or ()
+    for addr in addrs:
+        if addr.mailbox and addr.host:
+            return f"{_decode(addr.mailbox)}@{_decode(addr.host)}".lower()
+    return ""
+
+
+class ImapMailbox:
+    def __init__(self, account: AccountConfig, timeout: int = 60):
+        self.account = account
+        context = ssl_lib.create_default_context()
+        self.client = IMAPClient(
+            account.host,
+            port=account.port,
+            ssl=account.ssl,
+            ssl_context=context if account.ssl else None,
+            timeout=timeout,
+        )
+        if account.starttls and not account.ssl:
+            self.client.starttls(context)
+        self.client.login(account.username, account.password)
+        self._has_move = b"MOVE" in self.client.capabilities()
+        self._has_idle = self.client.has_capability("IDLE")
+        self._selected: str | None = None
+
+    def _select(self, folder: str, readonly: bool = True) -> dict:
+        info = self.client.select_folder(folder, readonly=readonly)
+        self._selected = folder
+        return info
+
+    def folder_status(self, folder: str) -> tuple[int, int]:
+        status = self.client.folder_status(folder, [b"UIDVALIDITY", b"UIDNEXT"])
+        return int(status[b"UIDVALIDITY"]), int(status[b"UIDNEXT"])
+
+    def fetch_after(self, folder: str, after_uid: int, limit: int | None = None) -> list[Message]:
+        self._select(folder, readonly=True)
+        # "n:*" always matches the newest message, even when its UID is below n.
+        uids = sorted(u for u in self.client.search(["UID", f"{after_uid + 1}:*"]) if u > after_uid)
+        if limit is not None:
+            uids = uids[-limit:]
+        messages: list[Message] = []
+        for start in range(0, len(uids), FETCH_BATCH):
+            batch = uids[start : start + FETCH_BATCH]
+            data = self.client.fetch(batch, ["ENVELOPE"])
+            for uid in batch:
+                env = data.get(uid, {}).get(b"ENVELOPE")
+                if env is None:
+                    continue
+                messages.append(
+                    Message(
+                        uid=uid,
+                        sender=_sender(env),
+                        message_id=_decode(env.message_id).strip(),
+                        subject=_decode(env.subject),
+                    )
+                )
+        return messages
+
+    def move(self, folder: str, uids: list[int], dest: str) -> None:
+        if not uids:
+            return
+        self._select(folder, readonly=False)
+        if self._has_move:
+            self.client.move(uids, dest)
+        else:
+            self.client.copy(uids, dest)
+            self.client.delete_messages(uids)
+            if self.client.has_capability("UIDPLUS"):
+                self.client.uid_expunge(uids)
+            else:
+                self.client.expunge()
+
+    def list_folders(self) -> list[str]:
+        return [name for _flags, _delim, name in self.client.list_folders()]
+
+    def wait_for_changes(self, folder: str, timeout: int) -> None:
+        if not self._has_idle:
+            import time
+
+            time.sleep(timeout)
+            return
+        self._select(folder, readonly=True)
+        self.client.idle()
+        try:
+            self.client.idle_check(timeout=timeout)
+        finally:
+            self.client.idle_done()
+
+    def close(self) -> None:
+        try:
+            self.client.logout()
+        except Exception:
+            log.debug("Logout failed", exc_info=True)

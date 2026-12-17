@@ -1,0 +1,154 @@
+"""inbox-sorter: sort IMAP mail by training folders."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import signal
+import sys
+import threading
+
+from .config import Config, ConfigError, load_config
+from .db import Store
+from .mailbox import ImapMailbox
+from .sorter import Sorter
+
+log = logging.getLogger("inbox_sorter")
+
+DEFAULT_CONFIG = os.environ.get("INBOX_SORTER_CONFIG", "/data/config.yaml")
+MAX_BACKOFF = 600
+
+
+def run_account(config: Config, name: str, store: Store, stop: threading.Event, once: bool) -> None:
+    account = config.account(name)
+    backoff = 5
+    while not stop.is_set():
+        mailbox = None
+        try:
+            mailbox = ImapMailbox(account)
+            log.info("[%s] Connected to %s", name, account.host)
+            sorter = Sorter(account, mailbox, store, config.dry_run)
+            sorter.apply_config_rules()
+            backoff = 5
+            while not stop.is_set():
+                sorter.run_cycle()
+                if once:
+                    return
+                # Wakes early when new mail arrives in the inbox (IMAP IDLE);
+                # otherwise rescans the training folders every scan_interval.
+                mailbox.wait_for_changes(account.inbox, config.scan_interval)
+        except Exception as exc:  # network errors, server hiccups, auth failures
+            if once:
+                raise
+            log.error("[%s] %s: %s; reconnecting in %ds", name, type(exc).__name__, exc, backoff)
+            stop.wait(backoff)
+            backoff = min(backoff * 2, MAX_BACKOFF)
+        finally:
+            if mailbox is not None:
+                mailbox.close()
+
+
+def cmd_run(config: Config, args) -> int:
+    if args.dry_run:
+        config.dry_run = True
+    store = Store(config.db_path)
+    store.prune_filed()
+    log.info(
+        "Starting inbox-sorter for %d account(s)%s",
+        len(config.accounts), " in DRY-RUN mode (nothing is moved)" if config.dry_run else "",
+    )
+    stop = threading.Event()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, lambda *_: stop.set())
+
+    threads = [
+        threading.Thread(
+            target=run_account, args=(config, a.name, store, stop, args.once),
+            name=a.name, daemon=True,
+        )
+        for a in config.accounts
+    ]
+    for t in threads:
+        t.start()
+    while any(t.is_alive() for t in threads) and not stop.is_set():
+        for t in threads:
+            t.join(timeout=1)
+    log.info("Stopped")
+    return 0
+
+
+def cmd_folders(config: Config, args) -> int:
+    for account in config.accounts:
+        if args.account and account.name != args.account:
+            continue
+        mailbox = ImapMailbox(account)
+        try:
+            print(f"{account.name}:")
+            for folder in sorted(mailbox.list_folders()):
+                print(f"  {folder}")
+        finally:
+            mailbox.close()
+    return 0
+
+
+def cmd_rules(config: Config, args) -> int:
+    store = Store(config.db_path)
+    if args.rules_cmd == "list":
+        rules = store.list_rules(args.account)
+        for r in rules:
+            print(f"{r.account:12} {r.folder:24} {r.kind:6} {r.value:40} {r.source}")
+        print(f"{len(rules)} rule(s)")
+        return 0
+
+    config.account(args.account)  # validate the name
+    kind, value = ("sender", args.sender) if args.sender else ("domain", args.domain.lstrip("@"))
+    if args.rules_cmd == "add":
+        store.set_rule(args.account, kind, value, args.folder, "manual")
+        print(f"Added: {kind} {value.lower()} -> {args.folder}")
+    else:
+        ok = store.delete_rule(args.account, kind, value)
+        print("Removed" if ok else "No such rule")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="inbox-sorter", description=__doc__)
+    p.add_argument("-c", "--config", default=DEFAULT_CONFIG, help="Path to config.yaml")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    run = sub.add_parser("run", help="Run the sorter")
+    run.add_argument("--once", action="store_true", help="Run one cycle per account and exit")
+    run.add_argument("--dry-run", action="store_true", help="Only log what would be moved")
+
+    folders = sub.add_parser("folders", help="List the folders on the IMAP server")
+    folders.add_argument("--account")
+
+    rules = sub.add_parser("rules", help="List, add or remove rules")
+    rsub = rules.add_subparsers(dest="rules_cmd", required=True)
+    rlist = rsub.add_parser("list")
+    rlist.add_argument("--account")
+    for name in ("add", "remove"):
+        r = rsub.add_parser(name)
+        r.add_argument("--account", required=True)
+        target = r.add_mutually_exclusive_group(required=True)
+        target.add_argument("--sender")
+        target.add_argument("--domain")
+        if name == "add":
+            r.add_argument("--folder", required=True)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        config = load_config(args.config)
+    except ConfigError as exc:
+        print(f"Config error: {exc}", file=sys.stderr)
+        return 2
+    logging.basicConfig(
+        level=config.log_level,
+        format="%(asctime)s %(levelname)-7s %(message)s",
+    )
+    handlers = {"run": cmd_run, "folders": cmd_folders, "rules": cmd_rules}
+    return handlers[args.cmd](config, args)

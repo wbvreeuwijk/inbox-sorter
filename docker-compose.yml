@@ -1,0 +1,13 @@
+services:
+  inbox-sorter:
+    build: .
+    image: inbox-sorter:latest
+    container_name: inbox-sorter
+    restart: unless-stopped
+    # Holds config.yaml and the SQLite database with your learned rules.
+    volumes:
+      - ./data:/data
+    # IMAP passwords, referenced from config.yaml with password_env.
+    env_file: .env
+    environment:
+      TZ: Europe/Amsterdam

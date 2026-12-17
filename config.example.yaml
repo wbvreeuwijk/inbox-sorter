@@ -1,0 +1,43 @@
+# Copy to data/config.yaml and edit.
+
+# Start in dry-run mode: everything is logged, nothing is moved.
+# Set to false (or INBOX_SORTER_DRY_RUN=false) once the logs look right.
+dry_run: true
+
+# How often (seconds) to rescan the training folders. New inbox mail is
+# handled immediately through IMAP IDLE.
+scan_interval: 120
+
+log_level: INFO
+
+# Where the SQLite database is kept. Defaults to the folder of this file.
+data_dir: /data
+
+accounts:
+  - name: personal
+    host: imap.example.com
+    port: 993
+    ssl: true
+    username: me@example.com
+    # Read the password from an environment variable (see .env),
+    # or use password_file: /run/secrets/imap_password
+    password_env: PERSONAL_IMAP_PASSWORD
+
+    inbox: INBOX
+    # Moving a message into one of these folders teaches the sorter to send
+    # future mail from that sender there. Moving it back to the inbox undoes it.
+    # Use the exact names that `inbox-sorter folders` prints, for example
+    # "INBOX.@SaneLater" on some servers.
+    training_folders:
+      - "@SaneLater"
+      - "@SaneNews"
+
+    # On first start, rules are seeded from up to this many of the newest
+    # messages already in each training folder (your existing Sanebox sorting).
+    bootstrap_limit: 1000
+
+    # Optional fixed rules. A sender rule beats a domain rule; a domain rule
+    # also covers subdomains. These are re-applied on every start.
+    rules:
+      - domain: example-shop.com
+        folder: "@SaneLater"

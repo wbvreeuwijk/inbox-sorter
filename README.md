@@ -1,0 +1,45 @@
+# inbox-sorter
+
+A small self-hosted replacement for Sanebox's "train by moving" sorting. It works with any IMAP account and runs in a Docker container, for example on a Raspberry Pi.
+
+## How it works
+
+- **Training folders.** You pick folders such as `@SaneLater` and `@SaneNews`. When you move a message into one of them, the sorter remembers the sender and files their future mail there.
+- **Retraining.** Moving a filed message back to the inbox, or into another training folder, updates the rule.
+- **New mail.** The sorter watches the inbox with IMAP IDLE and moves mail from known senders right away. Mail from unknown senders stays in the inbox.
+- **Starting from Sanebox.** Sanebox has no export, so on first start the sorter reads the newest messages already in your training folders (up to `bootstrap_limit` per folder) and seeds rules from them. Existing inbox mail is never touched.
+- **Rules.** Learned rules are per sender address. You can also add fixed sender or domain rules in the config or with the CLI. A sender rule beats a domain rule, and a domain rule covers subdomains.
+- **Dry run.** The default config logs what it would move without moving anything. Training still happens, so you can run it next to Sanebox and compare.
+
+State (rules, folder positions, recently filed messages) is kept in a SQLite file in the data folder.
+
+## Running with Docker
+
+```sh
+git clone https://github.com/wbvreeuwijk/inbox-sorter.git
+cd inbox-sorter
+mkdir -p data
+cp config.example.yaml data/config.yaml   # edit it
+cp .env.example .env                      # put your IMAP app password(s) here
+docker compose up -d --build
+docker compose logs -f
+```
+
+Useful commands inside the container:
+
+```sh
+docker compose run --rm inbox-sorter folders              # exact folder names on the server
+docker compose run --rm inbox-sorter run --once --dry-run # one pass, then exit
+docker compose run --rm inbox-sorter rules list
+docker compose run --rm inbox-sorter rules add --account personal --domain shop.com --folder @SaneLater
+docker compose run --rm inbox-sorter rules remove --account personal --sender someone@shop.com
+```
+
+When the dry-run logs look right, set `dry_run: false` in `data/config.yaml` and restart with `docker compose restart`. Turn off Sanebox for the account at the same time, so the two don't fight over the same folders.
+
+## Development
+
+```sh
+python -m venv .venv && .venv/bin/pip install -e '.[dev]'
+.venv/bin/pytest
+```
