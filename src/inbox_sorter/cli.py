@@ -30,7 +30,7 @@ def run_account(config: Config, name: str, store: Store, stop: threading.Event, 
             mailbox = ImapMailbox(account)
             log.info("[%s] Connected to %s", name, account.host)
             unsubscriber = Unsubscriber(account.smtp, account.username, config.dry_run)
-            sorter = Sorter(account, mailbox, store, config.dry_run, unsubscriber)
+            sorter = Sorter(account, mailbox, store, config.dry_run, unsubscriber, web_url=config.web.public_url)
             sorter.apply_config_rules()
             backoff = 5
             while not stop.is_set():
@@ -152,12 +152,18 @@ def cmd_rules(config: Config, args) -> int:
     if args.rules_cmd == "list":
         rules = store.list_rules(args.account)
         for r in rules:
-            print(f"{r.account:12} {r.folder:24} {r.kind:6} {r.value:40} {r.source}")
+            print(f"{r.account:12} {r.folder:24} {r.kind:7} {r.value:40} {r.source}")
         print(f"{len(rules)} rule(s)")
         return 0
 
     config.account(args.account)  # validate the name
-    kind, value = ("sender", args.sender) if args.sender else ("domain", args.domain.lstrip("@"))
+    if args.sender:
+        kind, value = "sender", args.sender
+    elif args.subject:
+        kind, value = "subject", args.subject.strip()
+    else:
+        kind, value = "domain", args.domain.lstrip("@")
+    value = value.lower()
     if args.rules_cmd == "add":
         store.set_rule(args.account, kind, value, args.folder, "manual")
         print(f"Added: {kind} {value.lower()} -> {args.folder}")
@@ -194,6 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
         target = r.add_mutually_exclusive_group(required=True)
         target.add_argument("--sender")
         target.add_argument("--domain")
+        target.add_argument("--subject", help="Text the subject contains")
         if name == "add":
             r.add_argument("--folder", required=True)
     return p

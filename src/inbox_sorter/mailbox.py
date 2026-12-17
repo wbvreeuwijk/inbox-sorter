@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+import re
 import ssl as ssl_lib
 from dataclasses import dataclass
 from email.header import decode_header, make_header
@@ -19,7 +20,8 @@ log = logging.getLogger(__name__)
 
 FETCH_BATCH = 200
 HEADER_FIELDS = (
-    b"BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID PRECEDENCE AUTO-SUBMITTED)]"
+    b"BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST LIST-ID PRECEDENCE "
+    b"AUTO-SUBMITTED IN-REPLY-TO REFERENCES X-AUTOREPLY X-AUTORESPOND X-AUTORESPONSE-SUPPRESS)]"
 )
 SENT_NAMES = ("Sent", "Sent Items", "Sent Messages", "Sent Mail", "Verzonden items", "Verzonden")
 
@@ -37,7 +39,31 @@ class Message:
     list_id: str = ""
     precedence: str = ""
     auto_submitted: str = ""
+    to: tuple[str, ...] = ()
+    cc: tuple[str, ...] = ()
+    in_reply_to: str = ""
+    references: str = ""
+    auto_reply_header: bool = False  # X-Autoreply, X-Autorespond and similar
+    seen: bool = True
 
+
+AUTO_REPLY_SUBJECTS = (
+    "out of office", "out of the office", "automatic reply", "auto reply", "autoreply",
+    "auto-reply", "afwezig", "automatisch antwoord", "abwesenheit", "vacation reply",
+)
+
+
+def is_auto_reply(msg: "Message") -> bool:
+    """Out-of-office and other automatic replies."""
+    if msg.auto_submitted.startswith("auto-replied") or msg.auto_reply_header:
+        return True
+    subject = msg.subject.lower()
+    return any(subject.startswith(p) or f": {p}" in subject[:40] for p in AUTO_REPLY_SUBJECTS)
+
+
+def message_ids(text: str) -> list[str]:
+    """All <...> message ids in an In-Reply-To or References header."""
+    return re.findall(r"<[^<>\s]+>", text or "")
 
 def leaf_name(name: str, delimiter: str) -> str:
     """'INBOX.@SaneLater' with '.' -> '@SaneLater'."""
@@ -72,8 +98,26 @@ class Mailbox(Protocol):
     def fetch_before(self, folder: str, before: dt.date) -> list[Message]:
         """Return messages the server received before the given date, oldest first."""
 
+    def fetch_since(self, folder: str, since: dt.date) -> list[Message]:
+        """Return messages the server received on or after the given date."""
+
+    def fetch_from(self, folder: str, sender: str) -> list[Message]:
+        """Return messages in a folder from exactly this sender address."""
+
     def move(self, folder: str, uids: list[int], dest: str) -> None:
         """Move messages from one folder to another."""
+
+    def copy(self, folder: str, uids: list[int], dest: str) -> None:
+        """Copy messages to another folder."""
+
+    def delete(self, folder: str, uids: list[int]) -> None:
+        """Delete messages from a folder for good."""
+
+    def mark_unseen(self, folder: str, uids: list[int]) -> None:
+        """Mark messages as unread."""
+
+    def append(self, folder: str, message: bytes, seen: bool = False) -> None:
+        """Add a new message to a folder."""
 
     def list_folders(self) -> list[tuple[str, str]]:
         """Return (name, hierarchy delimiter) for every selectable folder."""
@@ -161,11 +205,43 @@ class ImapMailbox:
         self._select(folder, readonly=True)
         return self._fetch(sorted(self.client.search(["BEFORE", before])))
 
+    def fetch_since(self, folder: str, since: dt.date) -> list[Message]:
+        self._select(folder, readonly=True)
+        return self._fetch(sorted(self.client.search(["SINCE", since])))
+
+    def fetch_from(self, folder: str, sender: str) -> list[Message]:
+        self._select(folder, readonly=True)
+        uids = sorted(self.client.search(["FROM", sender]))
+        return [m for m in self._fetch(uids) if m.sender == sender.lower()]
+
+    def copy(self, folder: str, uids: list[int], dest: str) -> None:
+        if uids:
+            self._select(folder, readonly=True)
+            self.client.copy(uids, dest)
+
+    def delete(self, folder: str, uids: list[int]) -> None:
+        if not uids:
+            return
+        self._select(folder, readonly=False)
+        self.client.delete_messages(uids)
+        if self.client.has_capability("UIDPLUS"):
+            self.client.uid_expunge(uids)
+        else:
+            self.client.expunge()
+
+    def mark_unseen(self, folder: str, uids: list[int]) -> None:
+        if uids:
+            self._select(folder, readonly=False)
+            self.client.remove_flags(uids, [b"\\Seen"])
+
+    def append(self, folder: str, message: bytes, seen: bool = False) -> None:
+        self.client.append(folder, message, flags=[b"\\Seen"] if seen else [])
+
     def _fetch(self, uids: list[int]) -> list[Message]:
         messages: list[Message] = []
         for start in range(0, len(uids), FETCH_BATCH):
             batch = uids[start : start + FETCH_BATCH]
-            data = self.client.fetch(batch, [b"ENVELOPE", b"INTERNALDATE", HEADER_FIELDS])
+            data = self.client.fetch(batch, [b"ENVELOPE", b"INTERNALDATE", b"FLAGS", HEADER_FIELDS])
             for uid in batch:
                 item = data.get(uid, {})
                 env = item.get(b"ENVELOPE")
@@ -185,6 +261,12 @@ class ImapMailbox:
                         list_id=headers.get("list-id", ""),
                         precedence=headers.get("precedence", "").lower(),
                         auto_submitted=headers.get("auto-submitted", "").lower(),
+                        to=_addresses(env.to),
+                        cc=_addresses(env.cc),
+                        in_reply_to=_decode(env.in_reply_to) or headers.get("in-reply-to", ""),
+                        references=headers.get("references", ""),
+                        auto_reply_header=bool(headers.get("x-autoreply") or headers.get("x-autorespond")),
+                        seen=b"\\Seen" in (item.get(b"FLAGS") or ()),
                     )
                 )
         return messages

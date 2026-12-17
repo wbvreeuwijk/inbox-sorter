@@ -145,3 +145,54 @@ def test_unknown_sender_setting(setup):
     client.post("/settings/unknown", headers=POST, data={"account": "me", "mode": "bulk"})
     assert store.get_setting("me", "unknown_senders") == "bulk"
     assert client.post("/settings/unknown", headers=POST, data={"account": "me", "mode": "x"}).status_code == 400
+
+
+def test_subject_rule_from_the_web(setup):
+    client, store = setup
+    client.post("/rules", headers=POST, data={
+        "account": "me", "action": "add", "kind": "subject", "value": "  Your Invoice ", "folder": "@SaneLater"})
+    (rule,) = store.subject_rules("me")
+    assert rule.value == "your invoice" and rule.folder == "@SaneLater"
+    page = client.post("/rules", headers=POST, follow_redirects=True, data={
+        "account": "me", "action": "add", "kind": "subject", "value": "ab", "folder": "@SaneLater"})
+    assert b"at least 3 characters" in page.data
+
+
+def test_settings_page(setup):
+    from inbox_sorter import settings
+    client, store = setup
+    store.set_setting("me", "special_folders", "@SaneCC,@SaneSnooze3h")
+    page = client.get("/settings?account=me")
+    assert b"Daily Digest" in page.data and b"@SaneSnooze3h" in page.data
+    form = {s.key: str(s.default) for s in settings.SETTINGS if s.kind == "int"}
+    form.update({"account": "me", "digest_enabled": "0", "auto_replies": "1", "cc_folder": "0", "digest_hour": "18"})
+    client.post("/settings", headers=POST, data=form)
+    assert settings.get(store, "me", "digest_hour") == 18
+    assert settings.get(store, "me", "digest_enabled") is False
+    assert settings.get(store, "me", "auto_replies") is True
+    form["digest_hour"] = "25"
+    page = client.post("/settings", headers=POST, data=form, follow_redirects=True)
+    assert b"use 0 to 23" in page.data
+    assert settings.get(store, "me", "digest_hour") == 18
+
+
+def test_snoozed_noreplies_and_deepclean_pages(setup):
+    import datetime as dt
+    client, store = setup
+    store.snooze("me", "<a@x>", "@SaneTomorrow", "2026-12-18 07:00:00", "a@x.com", "Call back")
+    assert b"Call back" in client.get("/snoozed?account=me").data
+    sent = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=5)).strftime("%Y-%m-%d %H:%M:%S")
+    store.track_sent("me", "<s@me>", sent, "boss@work.com", "Raise?", 7)
+    assert b"Raise?" in client.get("/noreplies?account=me").data
+    client.post("/deepclean", headers=POST, data={"account": "me", "action": "scan"})
+    store.set_deepclean("me", [{"sender": "deals@shop.com", "count": 40, "unread": 38, "latest": "2026-12-01", "bulk": 1}])
+    page = client.get("/deepclean?account=me")
+    assert b"deals@shop.com" in page.data and b"waiting" in page.data
+    client.post("/deepclean", headers=POST, data={
+        "account": "me", "action": "move", "sender": "deals@shop.com", "folder": "@SaneBlackHole", "rule": "1"})
+    jobs = store.pending_jobs("me")
+    assert jobs[-1]["kind"] == "deepclean_move"
+    assert jobs[-1]["payload"] == {"sender": "deals@shop.com", "folder": "@SaneBlackHole", "rule": True}
+    page = client.post("/deepclean", headers=POST, follow_redirects=True, data={
+        "account": "me", "action": "move", "sender": "deals@shop.com", "folder": "INBOX"})
+    assert b"Pick a sender and an @-folder" in page.data

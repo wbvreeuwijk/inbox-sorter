@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 
 import pytest
@@ -19,6 +20,7 @@ class FakeMailbox:
         self.uidnext = {f: 1 for f in folders}
         self.folders = {f: {} for f in folders}
         self.moves = []
+        self.appended = []
         self._n = 0
 
     def deliver(self, folder, sender, message_id=None, unsub="", unsub_post="", date=None):
@@ -32,7 +34,10 @@ class FakeMailbox:
 
     def user_move(self, folder, uid, dest):
         msg = self.folders[folder].pop(uid)
-        return self.deliver(dest, msg.sender, msg.message_id, msg.list_unsubscribe, msg.list_unsubscribe_post, msg.date)
+        new = self.uidnext[dest]
+        self.uidnext[dest] += 1
+        self.folders[dest][new] = dataclasses.replace(msg, uid=new)
+        return new
 
     def fetch_before(self, folder, before):
         return sorted((m for m in self.folders[folder].values() if m.date.date() < before), key=lambda m: m.uid)
@@ -59,6 +64,34 @@ class FakeMailbox:
     def find_sent_folder(self):
         return "Sent" if "Sent" in self.folders else None
 
+    def fetch_since(self, folder, since):
+        return sorted((m for m in self.folders[folder].values() if m.date.date() >= since), key=lambda m: m.uid)
+
+    def fetch_from(self, folder, sender):
+        return sorted((m for m in self.folders[folder].values() if m.sender == sender), key=lambda m: m.uid)
+
+    def copy(self, folder, uids, dest):
+        for uid in uids:
+            msg = self.folders[folder][uid]
+            new = self.uidnext[dest]
+            self.uidnext[dest] += 1
+            self.folders[dest][new] = dataclasses.replace(msg, uid=new)
+
+    def delete(self, folder, uids):
+        for uid in uids:
+            self.folders[folder].pop(uid, None)
+
+    def mark_unseen(self, folder, uids):
+        for uid in uids:
+            self.folders[folder][uid] = dataclasses.replace(self.folders[folder][uid], seen=False)
+
+    def append(self, folder, message, seen=False):
+        import email
+        import email.policy
+        parsed = email.message_from_bytes(message, policy=email.policy.default)
+        self.appended.append(parsed)
+        self.deliver(folder, parsed["From"].split("<")[-1].rstrip(">"), parsed["Message-ID"])
+
     def wait_for_changes(self, folder, timeout):
         pass
 
@@ -81,14 +114,19 @@ BLACKHOLE = "@SaneBlackHole"
 TRASH = "Trash"
 
 
-def make(store, mailbox=None, dry_run=False, rules=(), unsubscriber=None, trash=TRASH, unknown="off"):
+EARLY = dt.datetime(2026, 12, 17, 5, 0, tzinfo=dt.timezone.utc)  # before the Digest hour
+
+
+def make(store, mailbox=None, dry_run=False, rules=(), unsubscriber=None, trash=TRASH, unknown="off",
+         clock=lambda: EARLY, grace=0):
+    store.set_setting("test", "blackhole_grace_days", str(grace))
     mailbox = mailbox or FakeMailbox(["INBOX", LATER, NEWS, BLACKHOLE, TRASH])
     account = AccountConfig(
         name="test", host="imap.test", username="me@home.nl", password="p",
         bootstrap_limit=100, rules=list(rules),
         blackhole_folder=BLACKHOLE, trash_folder=trash, unknown_senders=unknown,
     )
-    return Sorter(account, mailbox, store, dry_run, unsubscriber), mailbox
+    return Sorter(account, mailbox, store, dry_run, unsubscriber, clock=clock), mailbox
 
 
 def test_domain_candidates():
@@ -529,3 +567,174 @@ def test_rules_beat_contacts_and_setting_can_change(store):
     mb.deliver("INBOX", "stranger@corp.com")
     sorter.run_cycle()
     assert mb.find("INBOX", "stranger@corp.com")
+
+
+# --- Sanebox parity features ------------------------------------------------
+
+CC = "@SaneCC"
+
+
+def test_cc_and_auto_replies(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, CC, BLACKHOLE]))
+    sorter.run_cycle()
+    assert CC not in sorter.folders  # not a training folder
+    deliver_full(mb, "INBOX", "team@work.com", to=("boss@work.com",), cc=("me@home.nl",))
+    deliver_full(mb, "INBOX", "direct@work.com", to=("me@home.nl",), cc=("x@work.com",))
+    deliver_full(mb, "INBOX", "away@work.com", to=("me@home.nl",), subject="Automatic reply: Meeting")
+    deliver_full(mb, "INBOX", "ooo@corp.com", to=("me@home.nl",), auto_submitted="auto-replied")
+    sorter.run_cycle()
+    assert mb.find(CC, "team@work.com")
+    assert mb.find("INBOX", "direct@work.com")
+    assert mb.find(LATER, "away@work.com") and mb.find(LATER, "ooo@corp.com")
+    assert store.action_totals("test", 7) == {"cc": 1, "autoreply": 2}
+    # Moving a CC'd message into @SaneCC by hand doesn't create a rule.
+    assert store.get_rule("test", "sender", "team@work.com") is None
+    # Settings can turn both off.
+    store.set_setting("test", "cc_folder", "0")
+    store.set_setting("test", "auto_replies", "0")
+    deliver_full(mb, "INBOX", "team2@work.com", to=("boss@work.com",), cc=("me@home.nl",))
+    deliver_full(mb, "INBOX", "away2@work.com", subject="Out of office")
+    sorter.run_cycle()
+    assert mb.find("INBOX", "team2@work.com") and mb.find("INBOX", "away2@work.com")
+
+
+def test_subject_rules_win(store):
+    sorter, mb = make(store)
+    sorter.run_cycle()
+    store.set_rule("test", "subject", "invoice", NEWS, "manual")
+    store.set_rule("test", "sender", "billing@shop.com", LATER, "manual")
+    deliver_full(mb, "INBOX", "billing@shop.com", subject="Your INVOICE for May")
+    deliver_full(mb, "INBOX", "billing@shop.com", subject="Order shipped")
+    sorter.run_cycle()
+    assert "Your INVOICE for May" in [m.subject for m in mb.find(NEWS, "billing@shop.com")]
+    assert [m.subject for m in mb.find(LATER, "billing@shop.com")] == ["Order shipped"]
+
+
+def test_old_database_gets_subject_rules(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.execute("""CREATE TABLE rules (account TEXT NOT NULL, kind TEXT NOT NULL CHECK (kind IN ('sender', 'domain')),
+        value TEXT NOT NULL, folder TEXT NOT NULL, source TEXT NOT NULL,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (account, kind, value))""")
+    conn.execute("INSERT INTO rules (account, kind, value, folder, source) VALUES ('a', 'sender', 'x@y.com', '@L', 't')")
+    conn.commit()
+    conn.close()
+    s = Store(path)
+    s.set_rule("a", "subject", "invoice", "@L", "manual")
+    assert {r.kind for r in s.list_rules("a")} == {"sender", "subject"}
+
+
+def test_snooze_folders(store):
+    clock = {"now": dt.datetime(2026, 12, 17, 15, 0, tzinfo=dt.timezone.utc)}  # a Thursday
+    folders = ["INBOX", LATER, "@SaneTomorrow", "@SaneNextWeek", "@SaneSnooze3h", BLACKHOLE]
+    sorter, mb = make(store, FakeMailbox(folders), clock=lambda: clock["now"])
+    store.set_setting("test", "digest_enabled", "0")
+    sorter.run_cycle()
+    assert set(sorter.snooze_folders) == {"@SaneTomorrow", "@SaneNextWeek", "@SaneSnooze3h"}
+    assert "@SaneTomorrow" not in sorter.folders
+    for folder in ("@SaneTomorrow", "@SaneNextWeek", "@SaneSnooze3h"):
+        uid = mb.deliver("INBOX", f"x@{folder[5:].lower()}.com")
+        sorter.run_cycle()
+        mb.user_move("INBOX", uid, folder)
+    sorter.run_cycle()
+    due = {i["folder"]: i["due_at"] for i in store.list_snoozed("test")}
+    assert due == {
+        "@SaneSnooze3h": "2026-12-17 18:00:00",
+        "@SaneTomorrow": "2026-12-18 07:00:00",
+        "@SaneNextWeek": "2026-12-21 07:00:00",
+    }
+    clock["now"] = dt.datetime(2026, 12, 17, 18, 1, tzinfo=dt.timezone.utc)
+    sorter.run_cycle()
+    (back,) = mb.find("INBOX", "x@snooze3h.com")
+    assert back.seen is False
+    sorter.run_cycle()  # the returned message is not sorted again or treated as training
+    assert mb.find("INBOX", "x@snooze3h.com")
+    assert store.get_rule("test", "sender", "x@snooze3h.com") is None
+    clock["now"] = dt.datetime(2026, 12, 21, 7, 5, tzinfo=dt.timezone.utc)
+    sorter.run_cycle()
+    assert mb.find("INBOX", "x@tomorrow.com") and mb.find("INBOX", "x@nextweek.com")
+    assert store.list_snoozed("test") == []
+
+
+def test_snooze_until():
+    from inbox_sorter.sorter import snooze_until
+    thu = dt.datetime(2026, 12, 17, 15, 0)
+    assert snooze_until("@SaneSnooze2d", thu, 8) == dt.datetime(2026, 12, 19, 8, 0)
+    assert snooze_until("@SaneSnooze1w", thu, 8) == dt.datetime(2026, 12, 24, 8, 0)
+    mon = dt.datetime(2026, 12, 21, 9, 0)
+    assert snooze_until("@SaneNextWeek", mon, 7) == dt.datetime(2026, 12, 28, 7, 0)
+    assert snooze_until("@SaneLater", thu, 7) is None
+
+
+def test_no_replies(store):
+    clock = {"now": dt.datetime(2026, 12, 17, 5, 0, tzinfo=dt.timezone.utc)}
+    folders = ["INBOX", "Sent", LATER, "@SaneNoReplies", BLACKHOLE]
+    sorter, mb = make(store, FakeMailbox(folders), clock=lambda: clock["now"])
+    sent_at = dt.datetime(2026, 12, 10, 9, 0, tzinfo=dt.timezone.utc)
+    deliver_full(mb, "Sent", "me@home.nl", message_id="<s1@me>", to=("a@x.com",), date=sent_at, subject="Question 1")
+    deliver_full(mb, "Sent", "me@home.nl", message_id="<s2@me>", to=("b@x.com",), date=sent_at, subject="Question 2")
+    deliver_full(mb, "Sent", "me@home.nl", message_id="<s3@me>", to=("me@home.nl",), date=sent_at)  # note to self
+    # A reply to s1 already arrived before the first start.
+    deliver_full(mb, "INBOX", "a@x.com", in_reply_to="<s1@me>", date=dt.datetime(2026, 12, 11, tzinfo=dt.timezone.utc))
+    sorter.run_cycle()
+    waiting = store.awaiting_reply("test", "2026-12-14 00:00:00", "2026-11-01 00:00:00")
+    assert [w["subject"] for w in waiting] == ["Question 2"]
+    assert [m.message_id for m in mb.folders["@SaneNoReplies"].values()] == ["<s2@me>"]
+    # The reply comes in: the copy leaves @SaneNoReplies.
+    deliver_full(mb, "INBOX", "b@x.com", references="<other@x> <s2@me>")
+    sorter.run_cycle()
+    assert not mb.folders["@SaneNoReplies"]
+    assert store.awaiting_reply("test", "2026-12-14 00:00:00", "2026-11-01 00:00:00") == []
+
+
+def test_daily_digest(store):
+    clock = {"now": dt.datetime(2026, 12, 17, 5, 0, tzinfo=dt.timezone.utc)}
+    sorter, mb = make(store, clock=lambda: clock["now"], unknown="strict")
+    sorter.run_cycle()
+    mb.deliver("INBOX", "promo@shop.com")
+    deliver_full(mb, "INBOX", "news@paper.com", list_id="<paper>", subject="Weekly <news>")
+    sorter.run_cycle()
+    assert mb.appended == []  # before the Digest hour
+    clock["now"] = dt.datetime(2026, 12, 17, 7, 30, tzinfo=dt.timezone.utc)
+    sorter.run_cycle()
+    (digest,) = mb.appended
+    assert digest["Subject"] == "Digest: 2 message(s) filed out of your inbox"
+    body = digest.get_body(("plain",)).get_content()
+    assert "promo@shop.com" in body and "news@paper.com" in body
+    assert "Weekly &lt;news&gt;" in digest.get_body(("html",)).get_content()
+    # The Digest itself stays in the inbox and only one is sent per day.
+    sorter.run_cycle()
+    assert len(mb.appended) == 1
+    assert [m.sender for m in mb.folders["INBOX"].values()] == ["me@home.nl"]
+
+
+def test_blackhole_grace_period(store):
+    clock = {"now": dt.datetime(2026, 12, 17, 5, 0, tzinfo=dt.timezone.utc)}
+    sorter, mb = make(store, clock=lambda: clock["now"], grace=7)
+    store.set_rule("test", "sender", "spam@junk.com", BLACKHOLE, "manual")
+    sorter.run_cycle()
+    mb.deliver("INBOX", "spam@junk.com", date=dt.datetime(2026, 12, 17, 4, 0))
+    sorter.run_cycle()
+    assert mb.find(BLACKHOLE, "spam@junk.com") and not mb.find(TRASH, "spam@junk.com")
+    clock["now"] = dt.datetime(2026, 12, 25, 5, 0, tzinfo=dt.timezone.utc)
+    sorter.run_cycle()
+    assert mb.find(TRASH, "spam@junk.com") and not mb.find(BLACKHOLE, "spam@junk.com")
+
+
+def test_deep_clean_jobs(store):
+    sorter, mb = make(store)
+    sorter.run_cycle()
+    for _ in range(3):
+        mb.deliver("INBOX", "noisy@ads.com")
+    mb.deliver("INBOX", "friend@home.org")
+    store.queue_job("test", "deepclean_scan", {})
+    sorter.run_cycle()
+    rows = store.deepclean("test")
+    assert (rows[0]["sender"], rows[0]["count"]) == ("noisy@ads.com", 3)
+    store.queue_job("test", "deepclean_move", {"sender": "noisy@ads.com", "folder": LATER, "rule": True})
+    sorter.run_cycle()
+    assert len(mb.find(LATER, "noisy@ads.com")) == 3 and mb.find("INBOX", "friend@home.org")
+    assert store.get_rule("test", "sender", "noisy@ads.com").folder == LATER
+    assert [r["sender"] for r in store.deepclean("test")] == ["friend@home.org"]
+    assert store.recent_jobs("test")[0]["status"] == "done"

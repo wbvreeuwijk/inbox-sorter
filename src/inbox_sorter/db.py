@@ -11,7 +11,7 @@ from pathlib import Path
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS rules (
     account    TEXT NOT NULL,
-    kind       TEXT NOT NULL CHECK (kind IN ('sender', 'domain')),
+    kind       TEXT NOT NULL CHECK (kind IN ('sender', 'domain', 'subject')),
     value      TEXT NOT NULL,
     folder     TEXT NOT NULL,
     source     TEXT NOT NULL,
@@ -69,6 +69,65 @@ CREATE TABLE IF NOT EXISTS settings (
     PRIMARY KEY (account, key)
 );
 
+CREATE TABLE IF NOT EXISTS snoozed (
+    account    TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    folder     TEXT NOT NULL,
+    due_at     TEXT NOT NULL,      -- ISO time (UTC) when it goes back to the inbox
+    sender     TEXT NOT NULL DEFAULT '',
+    subject    TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (account, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS digest_items (
+    id      INTEGER PRIMARY KEY,
+    account TEXT NOT NULL,
+    ts      TEXT NOT NULL DEFAULT (datetime('now')),
+    folder  TEXT NOT NULL,
+    sender  TEXT NOT NULL,
+    subject TEXT NOT NULL DEFAULT '',
+    reason  TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS sent_tracking (
+    account    TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    sent_at    TEXT NOT NULL,      -- ISO time (UTC)
+    recipients TEXT NOT NULL DEFAULT '',
+    subject    TEXT NOT NULL DEFAULT '',
+    replied    INTEGER NOT NULL DEFAULT 0,
+    in_folder  INTEGER NOT NULL DEFAULT 0,  -- 0 no, 1 copied to @SaneNoReplies, 2 removed again
+    sent_uid   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS reply_refs (
+    account    TEXT NOT NULL,
+    message_id TEXT NOT NULL,      -- an id that some incoming mail replied to
+    PRIMARY KEY (account, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id          INTEGER PRIMARY KEY,
+    account     TEXT NOT NULL,
+    kind        TEXT NOT NULL,
+    payload     TEXT NOT NULL DEFAULT '{}',
+    status      TEXT NOT NULL DEFAULT 'queued',
+    result      TEXT NOT NULL DEFAULT '',
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    finished_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS deepclean (
+    account TEXT NOT NULL,
+    sender  TEXT NOT NULL,
+    count   INTEGER NOT NULL,
+    unread  INTEGER NOT NULL DEFAULT 0,
+    latest  TEXT NOT NULL DEFAULT '',
+    bulk    INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (account, sender)
+);
+
 CREATE TABLE IF NOT EXISTS events (
     id      INTEGER PRIMARY KEY,
     account TEXT NOT NULL,
@@ -98,6 +157,9 @@ TRASHED = "trashed"        # sent to trash by a black-hole rule
 LEARNED = "learned"        # rule learned from the user moving a message
 MOVED_BACK = "moved_back"  # the user undid one of our moves
 UNSUBSCRIBED = "unsubscribe"
+CC_SORTED = "cc"            # you were only on CC
+AUTO_REPLY = "autoreply"   # an out-of-office or other automatic reply
+SNOOZE_RETURNED = "snoozed"  # came back from a snooze folder
 AUTO_SORTED = "auto"       # an unknown sender filed by the strictness setting
 ARCHIVED = "archived"      # expired out of an @-folder into the archive folder
 
@@ -127,6 +189,28 @@ class Store:
                 self._conn.execute("ALTER TABLE account_folders ADD COLUMN archive TEXT")
             except sqlite3.OperationalError:
                 pass
+            self._migrate_rules_kinds()
+
+    def _migrate_rules_kinds(self) -> None:
+        """Older databases only allowed sender and domain rules; add subject rules."""
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='rules'"
+        ).fetchone()
+        if row and "'subject'" not in row[0]:
+            self._conn.executescript("""
+                ALTER TABLE rules RENAME TO rules_old;
+                CREATE TABLE rules (
+                    account    TEXT NOT NULL,
+                    kind       TEXT NOT NULL CHECK (kind IN ('sender', 'domain', 'subject')),
+                    value      TEXT NOT NULL,
+                    folder     TEXT NOT NULL,
+                    source     TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    PRIMARY KEY (account, kind, value)
+                );
+                INSERT INTO rules SELECT * FROM rules_old;
+                DROP TABLE rules_old;
+            """)
 
     def close(self) -> None:
         self._conn.close()
@@ -454,3 +538,177 @@ class Store:
                 "SELECT * FROM unsubscribes WHERE account=? ORDER BY id DESC LIMIT ?", (account, limit)
             ).fetchall()
         return [dict(r) for r in rows]
+
+    # --- subject rules ----------------------------------------------------
+
+    def subject_rules(self, account: str) -> list[Rule]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM rules WHERE account=? AND kind='subject' ORDER BY length(value) DESC",
+                (account,),
+            ).fetchall()
+        return [Rule(**dict(r)) for r in rows]
+
+    # --- snooze ------------------------------------------------------------
+
+    def snooze(self, account: str, message_id: str, folder: str, due_at: str, sender: str, subject: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO snoozed (account, message_id, folder, due_at, sender, subject)
+                   VALUES (?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (account, message_id) DO UPDATE SET
+                     folder=excluded.folder, due_at=excluded.due_at""",
+                (account, message_id, folder, due_at, sender, subject),
+            )
+
+    def due_snoozes(self, account: str, now_iso: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM snoozed WHERE account=? AND due_at <= ? ORDER BY due_at", (account, now_iso)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def list_snoozed(self, account: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM snoozed WHERE account=? ORDER BY due_at", (account,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def unsnooze(self, account: str, message_id: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM snoozed WHERE account=? AND message_id=?", (account, message_id)
+            )
+
+    # --- digest ------------------------------------------------------------
+
+    def add_digest_item(self, account: str, folder: str, sender: str, subject: str, reason: str = "") -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO digest_items (account, folder, sender, subject, reason) VALUES (?, ?, ?, ?, ?)",
+                (account, folder, sender, subject, reason),
+            )
+
+    def take_digest_items(self, account: str) -> list[dict]:
+        """Return and remove everything collected since the last digest."""
+        with self._lock, self._conn:
+            rows = self._conn.execute(
+                "SELECT * FROM digest_items WHERE account=? ORDER BY folder, id", (account,)
+            ).fetchall()
+            self._conn.execute("DELETE FROM digest_items WHERE account=?", (account,))
+        return [dict(r) for r in rows]
+
+    # --- sent mail without replies -------------------------------------------
+
+    def track_sent(
+        self, account: str, message_id: str, sent_at: str, recipients: str, subject: str, sent_uid: int = 0
+    ) -> None:
+        with self._lock, self._conn:
+            replied = self._conn.execute(
+                "SELECT 1 FROM reply_refs WHERE account=? AND message_id=?", (account, message_id)
+            ).fetchone()
+            self._conn.execute(
+                """INSERT OR IGNORE INTO sent_tracking
+                   (account, message_id, sent_at, recipients, subject, replied, sent_uid)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (account, message_id, sent_at, recipients, subject, 1 if replied else 0, sent_uid),
+            )
+
+    def mark_replied(self, account: str, message_ids) -> None:
+        rows = [(account, m) for m in message_ids if m]
+        if not rows:
+            return
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO reply_refs (account, message_id) VALUES (?, ?)", rows
+            )
+            self._conn.executemany(
+                "UPDATE sent_tracking SET replied=1 WHERE account=? AND message_id=?", rows
+            )
+
+    def awaiting_reply(self, account: str, older_than: str, newer_than: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM sent_tracking WHERE account=? AND replied=0
+                   AND sent_at <= ? AND sent_at >= ? ORDER BY sent_at DESC""",
+                (account, older_than, newer_than),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def no_reply_folder_cleanup(self, account: str, newer_than: str) -> list[str]:
+        """Copies in @SaneNoReplies that got a reply or grew too old."""
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT message_id FROM sent_tracking WHERE account=? AND in_folder=1
+                   AND (replied=1 OR sent_at < ?)""",
+                (account, newer_than),
+            ).fetchall()
+        return [r["message_id"] for r in rows]
+
+    def set_in_folder(self, account: str, message_ids, value: int) -> None:
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "UPDATE sent_tracking SET in_folder=? WHERE account=? AND message_id=?",
+                [(value, account, m) for m in message_ids],
+            )
+
+    def prune_sent_tracking(self, account: str, older_than: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM sent_tracking WHERE account=? AND sent_at < ? AND in_folder != 1",
+                (account, older_than),
+            )
+
+    # --- jobs queued by the web UI -----------------------------------------
+
+    def queue_job(self, account: str, kind: str, payload: dict) -> int:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO jobs (account, kind, payload) VALUES (?, ?, ?)",
+                (account, kind, json.dumps(payload)),
+            )
+            return cur.lastrowid
+
+    def pending_jobs(self, account: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE account=? AND status='queued' ORDER BY id", (account,)
+            ).fetchall()
+        return [{**dict(r), "payload": json.loads(r["payload"])} for r in rows]
+
+    def finish_job(self, job_id: int, status: str, result: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE jobs SET status=?, result=?, finished_at=datetime('now') WHERE id=?",
+                (status, result, job_id),
+            )
+
+    def recent_jobs(self, account: str, limit: int = 10) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM jobs WHERE account=? ORDER BY id DESC LIMIT ?", (account, limit)
+            ).fetchall()
+        return [{**dict(r), "payload": json.loads(r["payload"])} for r in rows]
+
+    # --- deep clean ----------------------------------------------------------
+
+    def set_deepclean(self, account: str, rows: list[dict]) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM deepclean WHERE account=?", (account,))
+            self._conn.executemany(
+                """INSERT INTO deepclean (account, sender, count, unread, latest, bulk)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                [(account, r["sender"], r["count"], r["unread"], r["latest"], r["bulk"]) for r in rows],
+            )
+
+    def deepclean(self, account: str, limit: int = 200) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM deepclean WHERE account=? ORDER BY count DESC LIMIT ?", (account, limit)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def remove_deepclean_sender(self, account: str, sender: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM deepclean WHERE account=? AND sender=?", (account, sender))

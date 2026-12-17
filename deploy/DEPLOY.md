@@ -65,6 +65,20 @@ When it looks right:
 
 The service starts by itself when the Pi boots. Learned rules live in `data/inbox-sorter.sqlite3`; back up the `data` folder if you want to keep them.
 
+### Optional Sanebox folders
+
+Create any of these in your mail app, with exactly this name, to switch the feature on. The sorter picks them up within a few minutes, and the web UI's Settings page shows which ones it found.
+
+| Folder | What it does |
+|---|---|
+| `@SaneCC` | Mail where you're only on CC |
+| `@SaneNoReplies` | Copies of sent mail that got no reply yet |
+| `@SaneTomorrow` | Snooze until tomorrow morning |
+| `@SaneNextWeek` | Snooze until next Monday morning |
+| `@SaneSnooze3h`, `@SaneSnooze2d`, `@SaneSnooze1w` | Snooze for 3 hours, 2 days, 1 week (any number works) |
+
+To get a working link to the web UI in the Daily Digest, add `public_url: http://<pi-address>:8000` under `web:` in `data/config.yaml`.
+
 ## Troubleshooting
 
 - **"Could not log in to the mail server"**: check the server name, port (993 for SSL) and app password in `data/config.yaml` and `.env`, then run the installer again.

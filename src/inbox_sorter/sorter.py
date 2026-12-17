@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import datetime as dt
+import html
 import logging
-from collections import defaultdict
+import re
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from . import db
 from .config import AccountConfig
 from .db import Store
-from .mailbox import Mailbox, Message, is_archive_folder, is_at_folder, leaf_name
+from . import settings
+from .mailbox import (
+    Mailbox, Message, is_archive_folder, is_at_folder, is_auto_reply, leaf_name, message_ids,
+)
 from .unsubscribe import Result
 
 log = logging.getLogger(__name__)
@@ -32,6 +37,41 @@ ARCHIVE_BATCH_LOG = 5
 ARCHIVE_NAME = "@SaneArchive"
 LATER_NAME = "@SaneLater"
 NEWS_NAME = "@SaneNews"
+CC_NAME = "@SaneCC"
+NOREPLIES_NAME = "@SaneNoReplies"
+TOMORROW_NAME = "@SaneTomorrow"
+NEXTWEEK_NAME = "@SaneNextWeek"
+CUSTOM_SNOOZE = re.compile(r"^@SaneSnooze(\d+)([hdw])$", re.IGNORECASE)
+NO_REPLY_WINDOW_DAYS = 28
+
+
+def is_snooze_folder(leaf: str) -> bool:
+    return leaf in (TOMORROW_NAME, NEXTWEEK_NAME) or bool(CUSTOM_SNOOZE.match(leaf))
+
+
+def snooze_until(leaf: str, now: dt.datetime, morning_hour: int) -> dt.datetime | None:
+    """When mail moved into a snooze folder now should come back (in now's time zone)."""
+    def morning(day: dt.date) -> dt.datetime:
+        return dt.datetime.combine(day, dt.time(morning_hour), tzinfo=now.tzinfo)
+
+    if leaf == TOMORROW_NAME:
+        return morning(now.date() + dt.timedelta(days=1))
+    if leaf == NEXTWEEK_NAME:
+        return morning(now.date() + dt.timedelta(days=7 - now.weekday()))  # next Monday
+    match = CUSTOM_SNOOZE.match(leaf)
+    if not match:
+        return None
+    amount, unit = int(match.group(1)), match.group(2).lower()
+    if unit == "h":
+        return now + dt.timedelta(hours=amount)
+    days = amount * (7 if unit == "w" else 1)
+    return morning(now.date() + dt.timedelta(days=days))
+
+
+def utc_iso(when: dt.datetime) -> str:
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=dt.timezone.utc)
+    return when.astimezone(dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def is_bulk(msg: Message) -> bool:
@@ -73,13 +113,20 @@ class Sorter:
         store: Store,
         dry_run: bool,
         unsubscriber: Callable[[Message], Result] | None = None,
+        web_url: str = "",
+        clock: Callable[[], dt.datetime] = settings.now_local,
     ):
         self.account = account
         self.mailbox = mailbox
         self.store = store
         self.dry_run = dry_run
         self.unsubscriber = unsubscriber
+        self.web_url = web_url
+        self.clock = clock
         self.name = account.name
+        self.cc_folder: str | None = None
+        self.noreplies: str | None = None
+        self.snooze_folders: dict[str, str] = {}  # folder -> leaf name
         self.folders: list[str] = []  # the @-folders in use
         self.blackhole: str | None = None
         self.archive: str | None = None  # where expired mail goes
@@ -87,6 +134,7 @@ class Sorter:
         self._sent_checked = False
         self._warned: set[str] = set()
         self.own_address = account.username.lower() if "@" in account.username else ""
+        self.own_addresses = {a for a in [self.own_address, *account.addresses] if a}
         own = account.username.rsplit("@", 1)[-1].lower() if "@" in account.username else ""
         self.no_domain_rules = PUBLIC_MAIL_DOMAINS | set(account.no_domain_rules) | {own}
 
@@ -99,8 +147,29 @@ class Sorter:
             (n for n, d in listed if is_archive_folder(n, d)),
             key=lambda n: (leaf_name(n, dict(listed)[n]) != ARCHIVE_NAME, n),
         )
-        # The archive is filled by expiry only, never by rules or training.
-        found = [(n, d) for n, d in listed if is_at_folder(n, d) and not is_archive_folder(n, d)]
+        # Special folders (archive, snooze, @SaneCC, @SaneNoReplies) are never
+        # used for training; the sorter fills them itself.
+        cc = noreplies = None
+        snooze: dict[str, str] = {}
+        found = []
+        for n, d in listed:
+            if not is_at_folder(n, d) or is_archive_folder(n, d):
+                continue
+            leaf = leaf_name(n, d)
+            if leaf == CC_NAME:
+                cc = n
+            elif leaf == NOREPLIES_NAME:
+                noreplies = n
+            elif is_snooze_folder(leaf):
+                snooze[n] = leaf
+            else:
+                found.append((n, d))
+        if snooze != self.snooze_folders and snooze:
+            log.info("[%s] Snooze folders: %s", self.name, ", ".join(snooze))
+        self.cc_folder, self.noreplies, self.snooze_folders = cc, noreplies, snooze
+        special = ",".join(sorted(leaf for leaf in [*snooze.values(), cc and CC_NAME, noreplies and NOREPLIES_NAME] if leaf))
+        if self.store.get_setting(self.name, "special_folders") != special:
+            self.store.set_setting(self.name, "special_folders", special)
         wanted = self.account.training_folders
         if wanted:
             selected = [n for n, d in found if n in wanted or leaf_name(n, d) in wanted]
@@ -146,7 +215,12 @@ class Sorter:
         if not self.folders:
             self.refresh_folders()
         for rule in self.account.rules:
-            kind, value = ("sender", rule.sender) if rule.sender else ("domain", rule.domain)
+            if rule.sender:
+                kind, value = "sender", rule.sender
+            elif rule.subject:
+                kind, value = "subject", rule.subject
+            else:
+                kind, value = "domain", rule.domain
             if not self.allowed(rule.folder):
                 self._warn_once(f"Ignoring config rule for {value}: {rule.folder!r} is not an @-folder")
                 continue
@@ -168,10 +242,20 @@ class Sorter:
                 return rule.folder
         return None
 
+    def subject_rule(self, subject: str):
+        text = subject.lower()
+        for rule in self.store.subject_rules(self.name):
+            if rule.value in text:
+                return rule
+        return None
+
+    def setting(self, key: str):
+        return settings.get(self.store, self.name, key)
+
     def destination(self, rule_folder: str) -> str:
-        """Black-holed mail goes to the trash when a trash folder is set."""
+        """Black-holed mail goes straight to the trash only without a grace period."""
         acct = self.account
-        if rule_folder == self.blackhole and acct.trash_folder:
+        if rule_folder == self.blackhole and acct.trash_folder and self.setting("blackhole_grace_days") == 0:
             return acct.trash_folder
         return rule_folder
 
@@ -264,6 +348,7 @@ class Sorter:
                         report.learned += 1
                 continue
             user_moved = []
+            self._note_replies(messages)
             for msg in messages:
                 filed_to = self.store.get_filed_folder(self.name, msg.message_id) if msg.message_id else None
                 if filed_to == folder:
@@ -305,26 +390,56 @@ class Sorter:
                     report.unsubscribed += 1
 
         trash = self.account.trash_folder
-        if trash and not self.dry_run:
+        if trash and not self.dry_run and self.setting("blackhole_grace_days") == 0:
             self.mailbox.move(folder, [m.uid for m in messages], trash)
             for msg in messages:
                 if msg.message_id:
                     self.store.record_filed(self.name, msg.message_id, msg.sender, trash)
 
+    def decide(self, msg: Message) -> tuple[str | None, str, str]:
+        """Where a new inbox message should go: (folder or None, reason, event action)."""
+        inbox = self.account.inbox
+        rule = self.subject_rule(msg.subject)
+        if rule:
+            return rule.folder, f'subject has "{rule.value}"', db.MOVED
+        rule_folder = self.folder_for(msg.sender)
+        if rule_folder and rule_folder != inbox:
+            return rule_folder, "", db.TRASHED if rule_folder == self.blackhole else db.MOVED
+        if self.setting("auto_replies") and is_auto_reply(msg):
+            later = self._leaf_folder(LATER_NAME)
+            if later:
+                return later, "automatic reply", db.AUTO_REPLY
+        if (
+            self.cc_folder and self.setting("cc_folder")
+            and self.own_addresses & set(msg.cc) and not self.own_addresses & set(msg.to)
+        ):
+            return self.cc_folder, "you were on CC", db.CC_SORTED
+        if rule_folder == inbox:
+            return None, "", ""
+        folder, reason = self.classify_unknown(msg)
+        return folder, reason, db.AUTO_SORTED
+
+    def allowed_target(self, folder: str) -> bool:
+        return self.allowed(folder) or folder == self.cc_folder
+
     def sort_inbox(self, report: CycleReport) -> None:
         inbox = self.account.inbox
         messages, _ = self._new_messages(inbox, bootstrap_limit=None)
-        to_move: dict[str, list[Message]] = defaultdict(list)
-        auto: dict[int, str] = {}  # uid -> why an unknown sender was filed
+        self._note_replies(messages)
+        to_move: dict[str, list[tuple[Message, str, str]]] = defaultdict(list)
         for msg in messages:
             filed_to = self.store.get_filed_folder(self.name, msg.message_id) if msg.message_id else None
+            if filed_to == inbox:
+                # Put here by us (back from snooze, or the Digest): leave it alone.
+                self.store.forget_filed(self.name, msg.message_id)
+                continue
             if filed_to and filed_to == self.archive:
                 # Taken back out of the archive: don't treat it as a correction.
                 self.store.add_archive_exempt(self.name, msg.message_id)
                 self.store.forget_filed(self.name, msg.message_id)
                 log.info("[%s] %s moved back to the inbox from %s", self.name, msg.sender, filed_to)
                 continue
-            if filed_to and filed_to != inbox:
+            if filed_to:
                 # The user moved something we filed back to the inbox: retrain.
                 log.info("[%s] %s moved back to the inbox from %s", self.name, msg.sender, filed_to)
                 self._learn(msg, inbox, "trained")
@@ -332,38 +447,32 @@ class Sorter:
                 self.store.log_event(self.name, db.MOVED_BACK, msg.sender, filed_to)
                 report.moved_back += 1
                 continue
-            rule_folder = self.folder_for(msg.sender)
-            if rule_folder is None:
-                rule_folder, reason = self.classify_unknown(msg)
-                if rule_folder:
-                    auto[msg.uid] = reason
-            if not rule_folder or rule_folder == inbox:
+            folder, reason, action = self.decide(msg)
+            if not folder or folder == inbox:
                 continue
-            if not self.allowed(rule_folder):
-                self._warn_once(f"Not filing into {rule_folder!r}: it is not an @-folder on the server")
+            if not self.allowed_target(folder):
+                self._warn_once(f"Not filing into {folder!r}: it is not an @-folder on the server")
                 continue
-            to_move[rule_folder].append(msg)
+            to_move[folder].append((msg, reason, action))
 
-        for rule_folder, batch in to_move.items():
-            dest = self.destination(rule_folder)
-            action = db.TRASHED if rule_folder == self.blackhole else db.MOVED
-            for msg in batch:
+        for folder, batch in to_move.items():
+            dest = self.destination(folder)
+            for msg, reason, _ in batch:
                 log.info(
                     "[%s] %s %s -> %s%s: %s",
                     self.name, "Would move" if self.dry_run else "Moving",
-                    msg.sender, dest, f" ({auto[msg.uid]})" if msg.uid in auto else "", msg.subject[:80],
+                    msg.sender, dest, f" ({reason})" if reason else "", msg.subject[:80],
                 )
             if self.dry_run:
                 continue
-            self.mailbox.move(inbox, [m.uid for m in batch], dest)
-            for msg in batch:
+            self.mailbox.move(inbox, [m.uid for m, _, _ in batch], dest)
+            for msg, reason, action in batch:
                 if msg.message_id:
                     self.store.record_filed(self.name, msg.message_id, msg.sender, dest)
-                if msg.uid in auto:
-                    self.store.log_event(self.name, db.AUTO_SORTED, msg.sender, rule_folder, auto[msg.uid])
-                else:
-                    self.store.log_event(self.name, action, msg.sender, rule_folder)
-            report.moved[rule_folder] += len(batch)
+                self.store.log_event(self.name, action, msg.sender, folder, reason)
+                if action != db.TRASHED:
+                    self.store.add_digest_item(self.name, folder, msg.sender, msg.subject, reason)
+            report.moved[folder] += len(batch)
         self._commit(inbox, messages)
 
     def expire_folders(self, report: CycleReport, today: dt.date | None = None) -> None:
@@ -436,6 +545,9 @@ class Sorter:
         if not self.sent:
             return
         messages, bootstrap = self._new_messages(self.sent, self.account.contacts_bootstrap_limit)
+        self._track_sent(messages)
+        if bootstrap:
+            self._seed_replies()
         addresses = {a for m in messages for a in m.recipients}
         added = self.store.add_contacts(self.name, addresses)
         if bootstrap:
@@ -448,13 +560,204 @@ class Sorter:
             if added:
                 log.debug("[%s] %d contacts updated from sent mail", self.name, added)
 
+    # --- black hole grace period ------------------------------------------
+
+    def expire_blackhole(self) -> None:
+        trash, grace = self.account.trash_folder, self.setting("blackhole_grace_days")
+        if not (self.blackhole and trash and grace):
+            return
+        cutoff = self.clock().date() - dt.timedelta(days=grace)
+        batch = self.mailbox.fetch_before(self.blackhole, cutoff)
+        if not batch:
+            return
+        log.info(
+            "[%s] %s %d black-holed message(s) older than %d days to %s",
+            self.name, "Would move" if self.dry_run else "Moving", len(batch), grace, trash,
+        )
+        if self.dry_run:
+            return
+        self.mailbox.move(self.blackhole, [m.uid for m in batch], trash)
+        for msg in batch:
+            if msg.message_id:
+                self.store.record_filed(self.name, msg.message_id, msg.sender, trash)
+
+    # --- snooze --------------------------------------------------------------
+
+    def scan_snooze_folders(self) -> None:
+        now = self.clock()
+        for folder, leaf in self.snooze_folders.items():
+            messages, bootstrap = self._new_messages(folder, bootstrap_limit=1000)
+            for msg in messages:
+                if not msg.message_id:
+                    continue
+                due = snooze_until(leaf, now, self.setting("morning_hour"))
+                self.store.snooze(self.name, msg.message_id, folder, utc_iso(due), msg.sender, msg.subject)
+                log.info("[%s] Snoozed until %s: %s %s", self.name, due.strftime("%a %d %b %H:%M"), msg.sender, msg.subject[:60])
+            if not bootstrap:
+                self._commit(folder, messages)
+
+    def wake_snoozed(self, report: CycleReport) -> None:
+        due = self.store.due_snoozes(self.name, utc_iso(self.clock()))
+        by_folder: dict[str, list[dict]] = defaultdict(list)
+        for item in due:
+            by_folder[item["folder"]].append(item)
+        inbox = self.account.inbox
+        for folder, items in by_folder.items():
+            try:
+                present = {m.message_id: m for m in self.mailbox.fetch_after(folder, 0)}
+            except Exception as exc:  # the folder may have been deleted
+                log.warning("[%s] Can't read snooze folder %s: %s", self.name, folder, exc)
+                present = {}
+            back = [present[i["message_id"]] for i in items if i["message_id"] in present]
+            for msg in back:
+                log.info(
+                    "[%s] %s from %s to the inbox: %s %s", self.name,
+                    "Would bring back" if self.dry_run else "Bringing back", folder, msg.sender, msg.subject[:60],
+                )
+            if back and not self.dry_run:
+                uids = [m.uid for m in back]
+                self.mailbox.mark_unseen(folder, uids)
+                self.mailbox.move(folder, uids, inbox)
+                for msg in back:
+                    self.store.record_filed(self.name, msg.message_id, msg.sender, inbox)
+                    self.store.log_event(self.name, db.SNOOZE_RETURNED, msg.sender, folder)
+                report.moved[inbox] += len(back)
+            for item in items:
+                self.store.unsnooze(self.name, item["message_id"])
+
+    # --- sent mail without a reply -----------------------------------------------
+
+    def _note_replies(self, messages: list[Message]) -> None:
+        ids = set()
+        for msg in messages:
+            ids.update(message_ids(msg.in_reply_to))
+            ids.update(message_ids(msg.references))
+        if ids:
+            self.store.mark_replied(self.name, ids)
+
+    def _track_sent(self, messages: list[Message]) -> None:
+        window = self.clock() - dt.timedelta(days=NO_REPLY_WINDOW_DAYS)
+        for msg in messages:
+            others = [a for a in msg.to + msg.cc if a not in self.own_addresses]
+            if not msg.message_id or not others or not msg.date:
+                continue
+            sent = msg.date if msg.date.tzinfo else msg.date.replace(tzinfo=dt.timezone.utc)
+            if sent < window:
+                continue
+            self.store.track_sent(self.name, msg.message_id, utc_iso(sent), ", ".join(others), msg.subject, msg.uid)
+
+    def _seed_replies(self) -> None:
+        """On first start, look for replies already received in the last weeks."""
+        since = (self.clock() - dt.timedelta(days=NO_REPLY_WINDOW_DAYS)).date()
+        for folder in [self.account.inbox, *self.folders]:
+            try:
+                self._note_replies(self.mailbox.fetch_since(folder, since))
+            except Exception as exc:
+                log.debug("[%s] Couldn't scan %s for replies: %s", self.name, folder, exc)
+
+    def update_no_replies(self) -> None:
+        now = self.clock()
+        older = utc_iso(now - dt.timedelta(days=self.setting("no_reply_days")))
+        newer = utc_iso(now - dt.timedelta(days=NO_REPLY_WINDOW_DAYS))
+        self.store.prune_sent_tracking(self.name, utc_iso(now - dt.timedelta(days=60)))
+        if not (self.noreplies and self.sent) or self.dry_run:
+            return
+        waiting = [i for i in self.store.awaiting_reply(self.name, older, newer) if i["in_folder"] == 0]
+        if waiting:
+            self.mailbox.copy(self.sent, [i["sent_uid"] for i in waiting if i["sent_uid"]], self.noreplies)
+            self.store.set_in_folder(self.name, [i["message_id"] for i in waiting], 1)
+            log.info("[%s] %d sent message(s) without a reply copied to %s", self.name, len(waiting), self.noreplies)
+        done = self.store.no_reply_folder_cleanup(self.name, newer)
+        if done:
+            present = {m.message_id: m.uid for m in self.mailbox.fetch_after(self.noreplies, 0)}
+            self.mailbox.delete(self.noreplies, [present[i] for i in done if i in present])
+            self.store.set_in_folder(self.name, done, 2)
+
+    # --- Daily Digest ------------------------------------------------------
+
+    def maybe_send_digest(self) -> None:
+        if self.dry_run or not self.setting("digest_enabled"):
+            return
+        now = self.clock()
+        if now.hour < self.setting("digest_hour"):
+            return
+        today = now.date().isoformat()
+        if self.store.get_setting(self.name, "digest_last_date") == today:
+            return
+        self.store.set_setting(self.name, "digest_last_date", today)
+        items = self.store.take_digest_items(self.name)
+        if not items:
+            return
+        message, message_id = build_digest(items, self.own_address or "inbox-sorter@localhost", now, self.web_url)
+        self.mailbox.append(self.account.inbox, message, seen=False)
+        self.store.record_filed(self.name, message_id, self.own_address, self.account.inbox)
+        log.info("[%s] Digest with %d message(s) put in the inbox", self.name, len(items))
+
+    # --- jobs from the web UI (Deep Clean) -----------------------------------
+
+    def run_jobs(self) -> None:
+        for job in self.store.pending_jobs(self.name):
+            try:
+                result = self._run_job(job["kind"], job["payload"])
+                self.store.finish_job(job["id"], "done", result)
+                log.info("[%s] %s: %s", self.name, job["kind"], result)
+            except Exception as exc:
+                self.store.finish_job(job["id"], "failed", f"{type(exc).__name__}: {exc}")
+                log.exception("[%s] Job %s failed", self.name, job["kind"])
+
+    def _run_job(self, kind: str, payload: dict) -> str:
+        inbox = self.account.inbox
+        if kind == "deepclean_scan":
+            messages = self.mailbox.fetch_after(inbox, 0)
+            stats: dict[str, dict] = {}
+            for msg in messages:
+                if not msg.sender:
+                    continue
+                row = stats.setdefault(msg.sender, {"sender": msg.sender, "count": 0, "unread": 0, "latest": "", "bulk": 0})
+                row["count"] += 1
+                row["unread"] += 0 if msg.seen else 1
+                if msg.date and msg.date.isoformat() > row["latest"]:
+                    row["latest"] = msg.date.isoformat()
+                row["bulk"] |= int(is_bulk(msg))
+            self.store.set_deepclean(self.name, list(stats.values()))
+            self.store.set_setting(self.name, "deepclean_at", utc_iso(self.clock()))
+            return f"{len(messages)} messages from {len(stats)} senders in the inbox"
+        if kind == "deepclean_move":
+            sender, folder = payload["sender"].lower(), payload["folder"]
+            if not self.allowed(folder):
+                return f"{folder} is not an @-folder"
+            messages = self.mailbox.fetch_from(inbox, sender)
+            if payload.get("rule"):
+                self.store.set_rule(self.name, "sender", sender, folder, "manual")
+                if folder == self.blackhole and messages and self.unsubscriber and self.account.unsubscribe:
+                    if not self.store.has_unsubscribed(self.name, sender):
+                        res = self.unsubscriber(messages[-1])
+                        self.store.record_unsubscribe(self.name, sender, res.method, res.target, res.status, res.detail)
+            if self.dry_run:
+                return f"would move {len(messages)} messages from {sender} to {folder} (dry run)"
+            dest = self.destination(folder)
+            self.mailbox.move(inbox, [m.uid for m in messages], dest)
+            for msg in messages:
+                if msg.message_id:
+                    self.store.record_filed(self.name, msg.message_id, sender, dest)
+                self.store.log_event(self.name, db.MOVED, sender, folder, "deep clean")
+            self.store.remove_deepclean_sender(self.name, sender)
+            return f"moved {len(messages)} messages from {sender} to {dest}"
+        return f"unknown job {kind}"
+
     def run_cycle(self) -> CycleReport:
         report = CycleReport()
         self.refresh_folders()
         self.scan_sent()
         self.scan_training_folders(report)
+        self.scan_snooze_folders()
+        self.wake_snoozed(report)
         self.sort_inbox(report)
         self.expire_folders(report)
+        self.expire_blackhole()
+        self.update_no_replies()
+        self.run_jobs()
+        self.maybe_send_digest()
         if report.learned or report.total_moved or report.moved_back or report.unsubscribed or report.archived:
             log.info(
                 "[%s] Cycle: learned %d, moved %d, moved back %d, unsubscribed %d, archived %d",
@@ -462,3 +765,52 @@ class Sorter:
                 report.unsubscribed, report.archived,
             )
         return report
+
+
+def build_digest(items: list[dict], address: str, now: dt.datetime, web_url: str = "") -> tuple[bytes, str]:
+    """A Digest email listing what was filed out of the inbox, grouped by folder."""
+    from email.message import EmailMessage
+    from email.utils import format_datetime, make_msgid
+
+    by_folder: dict[str, list[dict]] = defaultdict(list)
+    for item in items:
+        by_folder[item["folder"]].append(item)
+    counts = Counter({f: len(v) for f, v in by_folder.items()})
+
+    lines = [f"{len(items)} message(s) were filed out of your inbox since the last Digest.", ""]
+    parts = [
+        '<div style="font-family:system-ui,-apple-system,Segoe UI,sans-serif;font-size:14px;color:#191919">',
+        f"<p>{len(items)} message(s) were filed out of your inbox since the last Digest.</p>",
+    ]
+    for folder, _ in counts.most_common():
+        rows = by_folder[folder]
+        lines.append(f"{folder} ({len(rows)})")
+        parts.append(f'<h3 style="margin:16px 0 4px">{html.escape(folder)} ({len(rows)})</h3>')
+        parts.append('<table style="border-collapse:collapse;width:100%">')
+        for row in rows:
+            reason = f" ({row['reason']})" if row["reason"] else ""
+            lines.append(f"  {row['sender']}: {row['subject']}{reason}")
+            parts.append(
+                '<tr><td style="padding:2px 12px 2px 0;color:#666;white-space:nowrap">'
+                f"{html.escape(row['sender'])}</td><td style=\"padding:2px 0\">{html.escape(row['subject'] or '(no subject)')}"
+                f'<span style="color:#999">{html.escape(reason)}</span></td></tr>'
+            )
+        parts.append("</table>")
+        lines.append("")
+    if web_url:
+        lines.append(f"Rules and settings: {web_url}")
+        parts.append(f'<p style="margin-top:16px"><a href="{html.escape(web_url)}">Open inbox-sorter</a> to change rules.</p>')
+    lines.append("Move a message back to your inbox to keep that sender there.")
+    parts.append('<p style="color:#666">Move a message back to your inbox to keep that sender there.</p></div>')
+
+    msg = EmailMessage()
+    message_id = make_msgid(domain="inbox-sorter.local")
+    msg["From"] = f"inbox-sorter <{address}>"
+    msg["To"] = address
+    msg["Subject"] = f"Digest: {len(items)} message(s) filed out of your inbox"
+    msg["Date"] = format_datetime(now)
+    msg["Message-ID"] = message_id
+    msg["Auto-Submitted"] = "auto-generated"
+    msg.set_content("\n".join(lines))
+    msg.add_alternative("".join(parts), subtype="html")
+    return bytes(msg), message_id

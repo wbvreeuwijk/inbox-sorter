@@ -18,6 +18,7 @@ class ManualRule:
     folder: str
     sender: str | None = None
     domain: str | None = None
+    subject: str | None = None
 
 
 @dataclass
@@ -38,6 +39,8 @@ class WebConfig:
     username: str = "admin"
     password: str | None = None
     password_source: str = ""  # where the password came from, for log messages
+    # The address you open the web UI at, e.g. http://raspberrypi.local:8000 (for links in the Digest).
+    public_url: str = ""
 
 
 @dataclass
@@ -75,6 +78,8 @@ class AccountConfig:
     sent_folder: str | None = None
     # How many recent sent messages to read on first start to learn your contacts.
     contacts_bootstrap_limit: int = 5000
+    # Other addresses that are yours (aliases), for @SaneCC and contacts.
+    addresses: list[str] = field(default_factory=list)
 
 
 
@@ -141,14 +146,16 @@ def _parse_rule(raw: dict, account: str) -> ManualRule:
     folder = raw.get("folder")
     sender = raw.get("sender")
     domain = raw.get("domain")
-    if not folder or bool(sender) == bool(domain):
+    subject = raw.get("subject")
+    if not folder or sum(bool(x) for x in (sender, domain, subject)) != 1:
         raise ConfigError(
-            f"Account {account!r}: each rule needs a folder and exactly one of sender or domain"
+            f"Account {account!r}: each rule needs a folder and exactly one of sender, domain or subject"
         )
     return ManualRule(
         folder=folder,
         sender=sender.lower() if sender else None,
         domain=domain.lower().lstrip("@") if domain else None,
+        subject=str(subject).strip().lower() if subject else None,
     )
 
 
@@ -174,6 +181,7 @@ def _parse_web(raw: dict | None) -> WebConfig:
         host=str(raw.get("host", "0.0.0.0")),
         port=int(raw.get("port", 8000)),
         username=str(raw.get("username", "admin")).strip(),
+        public_url=str(raw.get("public_url", "")).rstrip("/"),
         password=_resolve_password(raw, "web", required=False),
         password_source=(
             f"environment variable {raw['password_env']}" if raw.get("password_env")
@@ -217,6 +225,7 @@ def load_config(path: str | Path) -> Config:
                 unknown_senders=_unknown_mode(item.get("unknown_senders", "strict"), name),
                 sent_folder=item.get("sent_folder") or None,
                 contacts_bootstrap_limit=int(item.get("contacts_bootstrap_limit", 5000)),
+                addresses=[a.lower().strip() for a in item.get("addresses") or []],
             )
         )
     if not accounts:

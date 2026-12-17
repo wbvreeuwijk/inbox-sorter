@@ -13,6 +13,7 @@ dependencies = [
     "PyYAML>=6,<7",
     "Flask>=3,<4",
     "waitress>=3,<4",
+    "tzdata",
 ]
 
 [project.optional-dependencies]

@@ -15,15 +15,15 @@ from flask import (
     Flask, Response, abort, flash, redirect, render_template, request, session, url_for,
 )
 
-from . import db
+from . import db, settings as app_settings
 from .config import Config
 from .db import Store
-from .sorter import ARCHIVE_NAME
+from .sorter import ARCHIVE_NAME, CC_NAME, NEXTWEEK_NAME, NOREPLIES_NAME, NO_REPLY_WINDOW_DAYS, TOMORROW_NAME, utc_iso
 
 log = logging.getLogger(__name__)
 
 PERIODS = (7, 30, 90)
-FILED = (db.MOVED, db.TRASHED, db.ARCHIVED, db.AUTO_SORTED)
+FILED = (db.MOVED, db.TRASHED, db.ARCHIVED, db.AUTO_SORTED, db.CC_SORTED, db.AUTO_REPLY)
 UNKNOWN_LABELS = {
     "strict": "Strict: only people you've written to stay in the inbox (Sanebox's default)",
     "bulk": "Bulk only: newsletters and mailing lists are moved, other strangers stay",
@@ -124,6 +124,19 @@ def create_app(config: Config, store: Store) -> Flask:
 
     app.jinja_env.globals["csrf_token"] = csrf_token
 
+    @app.template_filter("local")
+    def local_time(value: str | None) -> str:
+        """Show a stored UTC time in the Pi's time zone (TZ)."""
+        if not value:
+            return ""
+        try:
+            when = dt.datetime.fromisoformat(value.replace(" ", "T"))
+        except ValueError:
+            return value
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=dt.timezone.utc)
+        return when.astimezone(app_settings.local_zone()).strftime("%a %d %b %H:%M")
+
     @app.before_request
     def guard() -> Response | None:
         if request.path == "/healthz" or request.path.startswith("/static/"):
@@ -194,7 +207,7 @@ def create_app(config: Config, store: Store) -> Flask:
         if days not in PERIODS:
             days = 30
         totals = store.action_totals(account, days)
-        filed = totals.get(db.MOVED, 0) + totals.get(db.TRASHED, 0)
+        filed = sum(totals.get(a, 0) for a in (db.MOVED, db.TRASHED, db.CC_SORTED, db.AUTO_REPLY))
         moved_back = totals.get(db.MOVED_BACK, 0)
         series = daily_series(store.daily_counts(account, days, FILED), days)
         folders = store.folder_counts(account, days, FILED)
@@ -249,8 +262,12 @@ def create_app(config: Config, store: Store) -> Flask:
         kind = request.form.get("kind")
         value = (request.form.get("value") or "").strip().lower().lstrip("@")
         folder = request.form.get("folder")
-        if kind not in ("sender", "domain") or not value:
-            flash("Enter a sender address or a domain.", "error")
+        if kind == "subject":
+            value = (request.form.get("value") or "").strip().lower()
+        if kind not in ("sender", "domain", "subject") or not value:
+            flash("Enter a sender address, a domain or subject text.", "error")
+        elif kind == "subject" and len(value) < 3:
+            flash("Subject text needs at least 3 characters, or it would match too much.", "error")
         elif kind == "sender" and "@" not in value:
             flash(f"{value!r} is not an email address. Use a domain rule for whole domains.", "error")
         elif action in ("add", "update"):
@@ -258,7 +275,8 @@ def create_app(config: Config, store: Store) -> Flask:
                 flash(f"{folder} can't be used: only the inbox and folders starting with @.", "error")
                 return redirect(url_for("rules", account=account))
             store.set_rule(account, kind, value, folder, "manual")
-            flash(f"{kind.capitalize()} {value} now goes to {folder}.", "ok")
+            label = f'Subject containing "{value}"' if kind == "subject" else f"{kind.capitalize()} {value}"
+            flash(f"{label} now goes to {folder}.", "ok")
         elif action == "delete":
             if store.delete_rule(account, kind, value):
                 flash(f"Removed the rule for {value}.", "ok")
@@ -306,6 +324,87 @@ def create_app(config: Config, store: Store) -> Flask:
         store.set_setting(account, "unknown_senders", mode)
         flash(f"Unknown senders: {UNKNOWN_LABELS[mode].split(':')[0].lower()}.", "ok")
         return redirect(url_for("rules", account=account))
+
+    @app.get("/settings")
+    def settings_page():
+        account = current_account()
+        rows = [{"s": s, "value": app_settings.get(store, account, s.key)} for s in app_settings.SETTINGS]
+        found = set(filter(None, (store.get_setting(account, "special_folders") or "").split(",")))
+        custom = sorted(f for f in found if f not in (CC_NAME, NOREPLIES_NAME, TOMORROW_NAME, NEXTWEEK_NAME))
+        return render_template(
+            "settings.html", account=account, rows=rows, zone=str(app_settings.local_zone()),
+            special=[(n, n in found) for n in (CC_NAME, NOREPLIES_NAME, TOMORROW_NAME, NEXTWEEK_NAME, *custom)],
+        )
+
+    @app.post("/settings")
+    def settings_post():
+        account = current_account()
+        errors = []
+        for s in app_settings.SETTINGS:
+            try:
+                store.set_setting(account, s.key, app_settings.parse(s.key, request.form.get(s.key)))
+            except ValueError as exc:
+                errors.append(str(exc))
+        for e in errors:
+            flash(e, "error")
+        if not errors:
+            flash("Settings saved. They apply from the next check of your mail.", "ok")
+        return redirect(url_for("settings_page", account=account))
+
+    @app.get("/snoozed")
+    def snoozed():
+        account = current_account()
+        return render_template("snoozed.html", account=account, items=store.list_snoozed(account))
+
+    @app.get("/noreplies")
+    def noreplies():
+        account = current_account()
+        now = dt.datetime.now(dt.timezone.utc)
+        days = app_settings.get(store, account, "no_reply_days")
+        items = store.awaiting_reply(
+            account, utc_iso(now - dt.timedelta(days=days)), utc_iso(now - dt.timedelta(days=NO_REPLY_WINDOW_DAYS))
+        )
+        return render_template(
+            "noreplies.html", account=account, items=items, days=days, window=NO_REPLY_WINDOW_DAYS,
+        )
+
+    @app.get("/deepclean")
+    def deepclean():
+        account = current_account()
+        folders, blackhole = store.get_account_folders(account)
+        inbox = config.account(account).inbox
+        jobs = store.recent_jobs(account, 10)
+        return render_template(
+            "deepclean.html", account=account, rows=store.deepclean(account),
+            scanned_at=store.get_setting(account, "deepclean_at"),
+            folders=[f for f in folders if f != inbox], blackhole=blackhole, jobs=jobs,
+            busy=any(j["status"] == "queued" for j in jobs),
+        )
+
+    @app.post("/deepclean")
+    def deepclean_post():
+        account = current_account()
+        action = request.form.get("action")
+        if action == "scan":
+            store.queue_job(account, "deepclean_scan", {})
+            flash("Scanning your inbox. This page fills in within a minute or two; reload it to see the result.", "ok")
+        elif action == "move":
+            folders, _ = store.get_account_folders(account)
+            sender = (request.form.get("sender") or "").strip().lower()
+            folder = request.form.get("folder", "")
+            if not sender or folder not in folders or folder == config.account(account).inbox:
+                flash("Pick a sender and an @-folder.", "error")
+            else:
+                rule = request.form.get("rule") == "1"
+                store.queue_job(account, "deepclean_move", {"sender": sender, "folder": folder, "rule": rule})
+                flash(
+                    f"Moving mail from {sender} to {folder}"
+                    + (" and adding a rule for future mail" if rule else "") + ". This happens within a minute or two.",
+                    "ok",
+                )
+        else:
+            abort(400)
+        return redirect(url_for("deepclean", account=account))
 
     @app.get("/unsubscribes")
     def unsubscribes():

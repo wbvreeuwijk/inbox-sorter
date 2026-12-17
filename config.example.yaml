@@ -20,6 +20,8 @@ web:
   port: 8000
   username: admin
   password_env: WEB_PASSWORD
+  # Address of the web UI as you open it, for links in the Daily Digest.
+  # public_url: http://raspberrypi.local:8000
 
 accounts:
   - name: personal
@@ -75,8 +77,23 @@ accounts:
 
     # Per-folder expiry (old mail moves to @SaneArchive) is set in the web UI.
 
-    # Optional fixed rules. A sender rule beats a domain rule; a domain rule
-    # also covers subdomains. These are re-applied on every start.
+    # Other addresses that are yours (aliases). Used to spot mail where you
+    # are only on CC, and to ignore notes to yourself.
+    # addresses:
+    #   - me@my-alias.com
+
+    # Folders the sorter fills itself, switched on by creating them:
+    #   @SaneCC          mail where you are only on CC
+    #   @SaneNoReplies   copies of sent mail that got no reply
+    #   @SaneTomorrow, @SaneNextWeek, @SaneSnooze3h/2d/1w   snooze folders
+    # Times, the Daily Digest and the black-hole grace period are on the
+    # web UI's Settings page.
+
+    # Optional fixed rules. A subject rule beats everything; a sender rule
+    # beats a domain rule; a domain rule also covers subdomains. These are
+    # re-applied on every start.
     rules:
       - domain: example-shop.com
         folder: "@SaneLater"   # must be the inbox or an @-folder
+      # - subject: invoice     # subject contains this text, any case
+      #   folder: "@SaneReceipts"

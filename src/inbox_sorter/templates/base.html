@@ -14,8 +14,12 @@
     <a href="{{ url_for('dashboard', account=account) }}" class="{{ 'active' if here == 'dashboard' }}">Statistics</a>
     <a href="{{ url_for('rules', account=account) }}" class="{{ 'active' if here == 'rules' }}">Rules</a>
     <a href="{{ url_for('archive', account=account) }}" class="{{ 'active' if here == 'archive' }}">Archive</a>
+    <a href="{{ url_for('deepclean', account=account) }}" class="{{ 'active' if here == 'deepclean' }}">Deep Clean</a>
+    <a href="{{ url_for('snoozed', account=account) }}" class="{{ 'active' if here == 'snoozed' }}">Snoozed</a>
+    <a href="{{ url_for('noreplies', account=account) }}" class="{{ 'active' if here == 'noreplies' }}">No replies</a>
     <a href="{{ url_for('unsubscribes', account=account) }}" class="{{ 'active' if here == 'unsubscribes' }}">Unsubscribes</a>
     <a href="{{ url_for('activity', account=account) }}" class="{{ 'active' if here == 'activity' }}">Activity</a>
+    <a href="{{ url_for('settings_page', account=account) }}" class="{{ 'active' if here == 'settings_page' }}">Settings</a>
   </nav>
   {% if accounts|length > 1 %}
   <form method="get" style="margin-left:auto">

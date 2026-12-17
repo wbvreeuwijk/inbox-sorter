@@ -21,13 +21,13 @@
   <form method="post" class="inline" action="{{ url_for('rules_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
     <input type="hidden" name="account" value="{{ account }}">
     <input type="hidden" name="action" value="add">
-    <select name="kind" aria-label="Rule type"><option value="sender">Sender</option><option value="domain">Domain</option></select>
-    <input name="value" placeholder="news@example.com or example.com" size="32" required aria-label="Sender or domain">
+    <select name="kind" aria-label="Rule type"><option value="sender">Sender</option><option value="domain">Domain</option><option value="subject">Subject contains</option></select>
+    <input name="value" placeholder="news@example.com, example.com or a word" size="32" required aria-label="Sender, domain or subject text">
     <span class="muted">goes to</span>
     <select name="folder" aria-label="Folder">{% for f in folders %}<option>{{ f }}</option>{% endfor %}</select>
     <button class="primary">Add</button>
   </form>
-  <p class="muted" style="margin:8px 0 0">A sender rule beats a domain rule. A domain rule also covers its subdomains.
+  <p class="muted" style="margin:8px 0 0">A subject rule beats everything else and matches text anywhere in the subject, ignoring case. A sender rule beats a domain rule. A domain rule also covers its subdomains.
     Only the inbox and folders starting with @ can be used.
     {% if blackhole %}Rules pointing at {{ blackhole }} block the sender{% if trash %} and send their mail to {{ trash }}{% endif %}.{% endif %}</p>
 </div>
@@ -42,7 +42,7 @@
     <span class="muted" style="margin-left:auto">{{ rules|length }} rule{{ '' if rules|length == 1 else 's' }}</span>
   </form>
   <table>
-    <tr><th>Sender or domain</th><th>Type</th><th>Folder</th><th>Source</th><th>Updated</th><th></th></tr>
+    <tr><th>Sender, domain or subject</th><th>Type</th><th>Folder</th><th>Source</th><th>Updated</th><th></th></tr>
     {% for r in rules %}
     <tr>
       <td>{{ r.value }}</td>
