@@ -40,7 +40,7 @@ cd /opt/inbox-sorter
 docker compose logs -f            # "Would move …" lines
 ```
 
-Or open the web UI at `http://<pi-address>:8080` (user `admin`) and check the Rules page.
+Or open the web UI at `http://<pi-address>:8000` (user `admin`) and check the Rules page.
 
 When it looks right:
 
@@ -69,4 +69,4 @@ The service starts by itself when the Pi boots. Learned rules live in `data/inbo
 
 - **"Could not log in to the mail server"**: check the server name, port (993 for SSL) and app password in `data/config.yaml` and `.env`, then run the installer again.
 - **"denied" when pulling the image**: the token is missing the `read:packages` scope, or has expired. Run `docker login ghcr.io -u wbvreeuwijk` with a new token.
-- **Web UI not reachable**: check that the container is running (`docker compose ps`) and that port 8080 is free on the Pi.
+- **Web UI not reachable**: check that the container is running (`docker compose ps`) and that port 8000 is free on the Pi.

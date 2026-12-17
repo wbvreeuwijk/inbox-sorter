@@ -6,7 +6,7 @@ services:
     container_name: inbox-sorter
     restart: unless-stopped
     ports:
-      - "8080:8080"   # web UI
+      - "8000:8000"   # web UI
     volumes:
       - ./data:/data  # config.yaml and the rules database
     env_file: .env    # IMAP and web UI passwords

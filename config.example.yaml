@@ -13,11 +13,11 @@ log_level: INFO
 # Where the SQLite database is kept. Defaults to the folder of this file.
 data_dir: /data
 
-# Web UI for editing rules and viewing statistics (http://<pi-address>:8080).
+# Web UI for editing rules and viewing statistics (http://<pi-address>:8000).
 # Basic-auth login; leave the password unset only on a network you trust.
 web:
   enabled: true
-  port: 8080
+  port: 8000
   username: admin
   password_env: WEB_PASSWORD
 

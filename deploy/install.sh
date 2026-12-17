@@ -86,7 +86,7 @@ services:
     container_name: inbox-sorter
     restart: unless-stopped
     ports:
-      - "8080:8080"   # web UI
+      - "8000:8000"   # web UI
     volumes:
       - ./data:/data  # config.yaml and the rules database
     env_file: .env    # IMAP and web UI passwords
@@ -142,7 +142,7 @@ data_dir: /data
 
 web:
   enabled: true
-  port: 8080
+  port: 8000
   username: admin
   password_env: WEB_PASSWORD
 
@@ -178,7 +178,7 @@ echo
 
 ADDRESS=$(hostname -I 2>/dev/null | awk '{print $1}')
 bold "Done. inbox-sorter is running in dry-run mode."
-info "Web UI:  http://${ADDRESS:-<pi-address>}:8080  (user: admin)"
+info "Web UI:  http://${ADDRESS:-<pi-address>}:8000  (user: admin)"
 if [[ -n "${GENERATED_WEB_PASSWORD:-}" ]]; then
   info "Web UI password: $WEB_PASSWORD  (also stored in $INSTALL_DIR/.env)"
 fi

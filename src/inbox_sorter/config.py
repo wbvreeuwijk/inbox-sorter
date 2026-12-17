@@ -34,7 +34,7 @@ class SmtpConfig:
 class WebConfig:
     enabled: bool = True
     host: str = "0.0.0.0"
-    port: int = 8080
+    port: int = 8000
     username: str = "admin"
     password: str | None = None
 
@@ -139,7 +139,7 @@ def _parse_web(raw: dict | None) -> WebConfig:
     return WebConfig(
         enabled=bool(raw.get("enabled", True)),
         host=str(raw.get("host", "0.0.0.0")),
-        port=int(raw.get("port", 8080)),
+        port=int(raw.get("port", 8000)),
         username=str(raw.get("username", "admin")),
         password=_resolve_password(raw, "web", required=False),
     )
