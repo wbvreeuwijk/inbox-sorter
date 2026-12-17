@@ -91,19 +91,17 @@ def test_other_pages(setup):
     assert client.get("/activity", headers=AUTH).status_code == 200
 
 
-def test_archive_settings(setup):
+def test_expiry_settings(setup):
     client, store = setup
-    store.sync_archive_folders("me", ["@SaneArchive2023", "@SaneArchive"])
     page = client.get("/archive", headers=AUTH)
-    assert b"@SaneArchive2023" in page.data
-    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneArchive2023", "mode": "date", "value": "2024-01-01"})
-    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneArchive", "mode": "days", "value": "365"})
-    settings = {s["folder"]: (s["mode"], s["value"]) for s in store.archive_settings("me")}
-    assert settings == {"@SaneArchive": ("days", "365"), "@SaneArchive2023": ("date", "2024-01-01")}
-    r = client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneArchive", "mode": "days", "value": "abc"})
-    assert b"number of days" in client.get(r.headers["Location"]).data
-    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneArchive", "mode": ""})
-    assert dict((s["folder"], s["mode"]) for s in store.archive_settings("me"))["@SaneArchive"] is None
-    # Folders that aren't archive folders on the server can't be set.
-    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "mode": "days", "value": "5"})
-    assert "@SaneLater" not in [s["folder"] for s in store.archive_settings("me")]
+    assert b"@SaneLater" in page.data and b"no <code>@SaneArchive</code> folder" in page.data
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "days": "30"})
+    assert store.folder_expiry("me") == {"@SaneLater": 30}
+    r = client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "days": "abc"})
+    assert b"between 1 and 36500" in client.get(r.headers["Location"]).data
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "days": ""})
+    assert store.folder_expiry("me") == {}
+    # The inbox and unknown folders can't expire.
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "INBOX", "days": "5"})
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "Elsewhere", "days": "5"})
+    assert store.folder_expiry("me") == {}

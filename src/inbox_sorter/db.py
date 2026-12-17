@@ -42,12 +42,10 @@ CREATE TABLE IF NOT EXISTS account_folders (
     blackhole TEXT
 );
 
-CREATE TABLE IF NOT EXISTS archive_settings (
+CREATE TABLE IF NOT EXISTS folder_expiry (
     account TEXT NOT NULL,
     folder  TEXT NOT NULL,
-    mode    TEXT,                 -- NULL (off), 'date' or 'days'
-    value   TEXT,                 -- an ISO date, or a number of days
-    present INTEGER NOT NULL DEFAULT 1,
+    days    INTEGER NOT NULL,     -- mail older than this moves to the archive
     PRIMARY KEY (account, folder)
 );
 
@@ -86,7 +84,7 @@ TRASHED = "trashed"        # sent to trash by a black-hole rule
 LEARNED = "learned"        # rule learned from the user moving a message
 MOVED_BACK = "moved_back"  # the user undid one of our moves
 UNSUBSCRIBED = "unsubscribe"
-ARCHIVED = "archived"      # moved from the inbox to an @SaneArchive folder
+ARCHIVED = "archived"      # expired out of an @-folder into the archive folder
 
 
 @dataclass(frozen=True)
@@ -110,6 +108,10 @@ class Store:
             if str(path) != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(SCHEMA)
+            try:  # added after the first release
+                self._conn.execute("ALTER TABLE account_folders ADD COLUMN archive TEXT")
+            except sqlite3.OperationalError:
+                pass
 
     def close(self) -> None:
         self._conn.close()
@@ -192,13 +194,15 @@ class Store:
 
     # --- folders in use (written by the sorter, read by the web UI) ---------
 
-    def set_account_folders(self, account: str, folders: list[str], blackhole: str | None) -> None:
+    def set_account_folders(
+        self, account: str, folders: list[str], blackhole: str | None, archive: str | None = None
+    ) -> None:
         with self._lock, self._conn:
             self._conn.execute(
-                """INSERT INTO account_folders (account, folders, blackhole) VALUES (?, ?, ?)
+                """INSERT INTO account_folders (account, folders, blackhole, archive) VALUES (?, ?, ?, ?)
                    ON CONFLICT (account) DO UPDATE SET
-                     folders=excluded.folders, blackhole=excluded.blackhole""",
-                (account, json.dumps(folders), blackhole),
+                     folders=excluded.folders, blackhole=excluded.blackhole, archive=excluded.archive""",
+                (account, json.dumps(folders), blackhole, archive),
             )
 
     def get_account_folders(self, account: str) -> tuple[list[str], str | None]:
@@ -210,34 +214,34 @@ class Store:
             return [], None
         return json.loads(row["folders"]), row["blackhole"]
 
-    # --- archive folders ------------------------------------------------
+    def get_archive_folder(self, account: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT archive FROM account_folders WHERE account=?", (account,)
+            ).fetchone()
+        return row["archive"] if row else None
 
-    def sync_archive_folders(self, account: str, folders: list[str]) -> None:
-        with self._lock, self._conn:
-            self._conn.execute("UPDATE archive_settings SET present=0 WHERE account=?", (account,))
-            for folder in folders:
-                self._conn.execute(
-                    """INSERT INTO archive_settings (account, folder, present) VALUES (?, ?, 1)
-                       ON CONFLICT (account, folder) DO UPDATE SET present=1""",
-                    (account, folder),
-                )
+    # --- expiry and archiving ---------------------------------------------
 
-    def archive_settings(self, account: str) -> list[dict]:
-        """The archive folders currently on the server, with their settings."""
+    def folder_expiry(self, account: str) -> dict[str, int]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT folder, mode, value FROM archive_settings WHERE account=? AND present=1 ORDER BY folder",
-                (account,),
+                "SELECT folder, days FROM folder_expiry WHERE account=?", (account,)
             ).fetchall()
-        return [dict(r) for r in rows]
+        return {r["folder"]: r["days"] for r in rows}
 
-    def set_archive_setting(self, account: str, folder: str, mode: str | None, value: str | None) -> bool:
+    def set_folder_expiry(self, account: str, folder: str, days: int | None) -> None:
         with self._lock, self._conn:
-            cur = self._conn.execute(
-                "UPDATE archive_settings SET mode=?, value=? WHERE account=? AND folder=? AND present=1",
-                (mode, value, account, folder),
-            )
-            return cur.rowcount > 0
+            if days is None:
+                self._conn.execute(
+                    "DELETE FROM folder_expiry WHERE account=? AND folder=?", (account, folder)
+                )
+            else:
+                self._conn.execute(
+                    """INSERT INTO folder_expiry (account, folder, days) VALUES (?, ?, ?)
+                       ON CONFLICT (account, folder) DO UPDATE SET days=excluded.days""",
+                    (account, folder, days),
+                )
 
     def add_archive_exempt(self, account: str, message_id: str) -> None:
         with self._lock, self._conn:

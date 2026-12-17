@@ -398,49 +398,57 @@ def test_training_folders_setting_limits_the_at_folders(store):
 
 
 ARCHIVE = "@SaneArchive"
-ARCHIVE_OLD = "@SaneArchive2023"
 
 
-def test_archive_folders_are_not_training_folders(store):
-    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, ARCHIVE, BLACKHOLE]))
+def test_archive_folder_is_not_a_training_folder(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, "@SaneArchive2023", ARCHIVE, BLACKHOLE]))
     mb.deliver(ARCHIVE, "a@b.com")
     sorter.run_cycle()
-    assert sorter.archives == [ARCHIVE]
-    assert ARCHIVE not in sorter.folders
+    assert sorter.archive == ARCHIVE  # the exact name wins
+    assert ARCHIVE not in sorter.folders and "@SaneArchive2023" not in sorter.folders
     assert sorter.folder_for("a@b.com") is None
 
 
-def test_archive_moves_old_inbox_mail_by_date(store):
-    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, ARCHIVE, ARCHIVE_OLD, BLACKHOLE]))
-    mb.deliver("INBOX", "x@old.com", date=dt.datetime(2023, 5, 1))
-    mb.deliver("INBOX", "y@mid.com", date=dt.datetime(2025, 3, 1))
-    mb.deliver("INBOX", "z@new.com", date=dt.datetime(2026, 12, 1))
-    sorter.run_cycle()  # discovers folders; nothing configured yet
-    assert len(mb.folders["INBOX"]) == 3
+def test_expired_mail_moves_to_the_archive(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, NEWS, ARCHIVE, BLACKHOLE]))
+    today = dt.date.today()
+    old = dt.datetime.combine(today - dt.timedelta(days=40), dt.time())
+    new = dt.datetime.combine(today - dt.timedelta(days=5), dt.time())
+    mb.deliver(LATER, "old@a.com", date=old)
+    mb.deliver(LATER, "new@a.com", date=new)
+    mb.deliver(NEWS, "old@n.com", date=old)
+    mb.deliver("INBOX", "old@i.com", date=old)
+    sorter.run_cycle()
+    assert not mb.folders[ARCHIVE]  # nothing expires until set
 
-    store.set_archive_setting("test", ARCHIVE_OLD, "date", "2024-01-01")
-    store.set_archive_setting("test", ARCHIVE, "days", "365")
+    store.set_folder_expiry("test", LATER, 30)
     report = sorter.run_cycle()
-    assert report.archived == 2
-    assert mb.find(ARCHIVE_OLD, "x@old.com")
-    assert mb.find(ARCHIVE, "y@mid.com")
-    assert mb.find("INBOX", "z@new.com")
-    assert store.action_totals("test", 7)["archived"] == 2
+    assert report.archived == 1
+    assert mb.find(ARCHIVE, "old@a.com")
+    assert mb.find(LATER, "new@a.com")
+    assert mb.find(NEWS, "old@n.com")  # no expiry on @SaneNews
+    assert mb.find("INBOX", "old@i.com")  # the inbox never expires
+    assert store.action_totals("test", 7)["archived"] == 1
+    # Our own move into the archive is not training.
+    assert sorter.folder_for("old@a.com") == LATER
 
 
-def test_archive_dry_run_and_moved_back_mail_stays(store):
-    sorter, mb = make(store, FakeMailbox(["INBOX", ARCHIVE, BLACKHOLE]), dry_run=True)
+def test_mail_taken_out_of_the_archive_stays(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, ARCHIVE, BLACKHOLE]))
     sorter.run_cycle()
-    mb.deliver("INBOX", "x@old.com", date=dt.datetime(2020, 1, 1))
-    store.set_archive_setting("test", ARCHIVE, "days", "30")
-    sorter.run_cycle()
-    assert mb.find("INBOX", "x@old.com")  # dry run
-
-    sorter.dry_run = False
+    store.set_folder_expiry("test", LATER, 30)
+    mb.deliver(LATER, "x@old.com", date=dt.datetime(2020, 1, 1))
     sorter.run_cycle()
     (msg,) = mb.find(ARCHIVE, "x@old.com")
-    mb.user_move(ARCHIVE, msg.uid, "INBOX")
+    mb.user_move(ARCHIVE, msg.uid, LATER)
     sorter.run_cycle()
     sorter.run_cycle()
-    assert mb.find("INBOX", "x@old.com")
-    assert sorter.folder_for("x@old.com") is None  # no rule learned from it
+    assert mb.find(LATER, "x@old.com")
+
+
+def test_expiry_without_archive_folder_and_dry_run(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, BLACKHOLE]), dry_run=True)
+    store.set_folder_expiry("test", LATER, 1)
+    mb.deliver(LATER, "x@old.com", date=dt.datetime(2020, 1, 1))
+    sorter.run_cycle()  # no archive folder: warns, does nothing
+    assert mb.find(LATER, "x@old.com")

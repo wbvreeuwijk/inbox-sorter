@@ -17,7 +17,7 @@ from flask import (
 from . import db
 from .config import Config
 from .db import Store
-from .sorter import archive_cutoff
+from .sorter import ARCHIVE_NAME
 
 log = logging.getLogger(__name__)
 
@@ -204,42 +204,31 @@ def create_app(config: Config, store: Store) -> Flask:
     @app.get("/archive")
     def archive():
         account = current_account()
-        today = dt.date.today()
-        folders = []
-        for item in store.archive_settings(account):
-            cutoff = archive_cutoff(item["mode"], item["value"], today)
-            folders.append({**item, "cutoff": cutoff})
-        return render_template("archive.html", account=account, folders=folders)
+        folders, blackhole = store.get_account_folders(account)
+        inbox = config.account(account).inbox
+        expiry = store.folder_expiry(account)
+        rows = [{"folder": f, "days": expiry.get(f)} for f in folders if f != inbox]
+        return render_template(
+            "archive.html", account=account, rows=rows,
+            archive=store.get_archive_folder(account), archive_name=ARCHIVE_NAME,
+        )
 
     @app.post("/archive")
     def archive_post():
         account = current_account()
+        folders, _ = store.get_account_folders(account)
         folder = request.form.get("folder", "")
-        mode = request.form.get("mode") or None
-        value = (request.form.get("value") or "").strip() or None
-        error = None
-        if mode == "date":
-            try:
-                value = dt.date.fromisoformat(value or "").isoformat()
-            except ValueError:
-                error = "Pick a date."
-        elif mode == "days":
-            if not (value or "").isdigit() or not 1 <= int(value) <= 36500:
-                error = "Enter a number of days between 1 and 36500."
-        elif mode is None:
-            value = None
+        raw = (request.form.get("days") or "").strip()
+        if folder not in folders or folder == config.account(account).inbox:
+            flash(f"{folder} can't expire: only @-folders can.", "error")
+        elif not raw:
+            store.set_folder_expiry(account, folder, None)
+            flash(f"Mail in {folder} no longer expires.", "ok")
+        elif not raw.isdigit() or not 1 <= int(raw) <= 36500:
+            flash("Enter a number of days between 1 and 36500, or leave it empty for never.", "error")
         else:
-            abort(400)
-        if error:
-            flash(error, "error")
-        elif store.set_archive_setting(account, folder, mode, value):
-            if mode is None:
-                flash(f"Archiving into {folder} is off.", "ok")
-            else:
-                cutoff = archive_cutoff(mode, value, dt.date.today())
-                flash(f"Inbox mail received before {cutoff:%d %b %Y} will go to {folder}.", "ok")
-        else:
-            flash(f"{folder} is not an archive folder on the server.", "error")
+            store.set_folder_expiry(account, folder, int(raw))
+            flash(f"Mail in {folder} older than {int(raw)} days will move to the archive.", "ok")
         return redirect(url_for("archive", account=account))
 
     @app.get("/unsubscribes")

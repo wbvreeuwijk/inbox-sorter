@@ -1,51 +1,35 @@
 {% extends "base.html" %}
 {% block title %}Archive · inbox-sorter{% endblock %}
 {% block content %}
-<h1>Archive folders</h1>
+<h1>Archive</h1>
 <div class="card">
-  <p class="muted" style="margin-top:0">Every folder whose name starts with <code>@SaneArchive</code> is an archive folder.
-    Inbox mail received before a folder's date is moved into it. Use a fixed date, or a number of days to keep a rolling window.
-    With several archive folders, each message goes to the folder with the earliest date that is still after the message.
-    Moving an archived message back to the inbox keeps it there.</p>
-  {% if folders %}
+  <p class="muted" style="margin-top:0">Give an @-folder an expiry in days, and mail in it older than that moves to
+    {% if archive %}<strong>{{ archive }}</strong>{% else %}the archive folder{% endif %}.
+    Leave it empty to keep mail in the folder forever. Mail you take back out of the archive isn't archived again.</p>
+  {% if not archive %}
+  <div class="flash error">There's no <code>{{ archive_name }}</code> folder on the server yet. Create one in your mail app and it will be picked up within a few minutes. Until then nothing is archived.</div>
+  {% endif %}
+  {% if rows %}
   <table>
-    <tr><th>Folder</th><th>Archive inbox mail received before</th><th>Currently</th></tr>
-    {% for f in folders %}
+    <tr><th>Folder</th><th>Expire mail older than</th><th>Currently</th></tr>
+    {% for r in rows %}
     <tr>
-      <td>{{ f.folder }}</td>
+      <td>{{ r.folder }}</td>
       <td>
-        <form method="post" class="inline archive-form" action="{{ url_for('archive_post') }}">
+        <form method="post" class="inline" action="{{ url_for('archive_post') }}">
           <input type="hidden" name="account" value="{{ account }}">
-          <input type="hidden" name="folder" value="{{ f.folder }}">
-          <select name="mode" aria-label="Archive rule for {{ f.folder }}" onchange="this.form.dataset.mode = this.value">
-            <option value="" {{ 'selected' if not f.mode }}>Off</option>
-            <option value="date" {{ 'selected' if f.mode == 'date' }}>a fixed date</option>
-            <option value="days" {{ 'selected' if f.mode == 'days' }}>a number of days ago</option>
-          </select>
-          <input name="value" class="v-date" type="date" value="{{ f.value if f.mode == 'date' }}" aria-label="Date">
-          <input name="value" class="v-days" type="number" min="1" max="36500" placeholder="days" value="{{ f.value if f.mode == 'days' }}" aria-label="Days" style="width:90px">
+          <input type="hidden" name="folder" value="{{ r.folder }}">
+          <input name="days" type="number" min="1" max="36500" placeholder="never" value="{{ r.days or '' }}" aria-label="Expiry in days for {{ r.folder }}" style="width:100px">
+          <span class="muted">days</span>
           <button class="primary">Save</button>
         </form>
       </td>
-      <td>{% if f.cutoff %}before {{ f.cutoff.strftime('%d %b %Y') }}{% else %}<span class="muted">off</span>{% endif %}</td>
+      <td>{% if r.days %}after {{ r.days }} days{% else %}<span class="muted">never</span>{% endif %}</td>
     </tr>
     {% endfor %}
   </table>
   {% else %}
-  <p class="muted">No archive folders found yet. Create a folder whose name starts with <code>@SaneArchive</code> (for example <code>@SaneArchive2024</code>) and it shows up here within a few minutes.</p>
+  <p class="muted">No @-folders found yet. They appear here once the sorter has connected to your mail.</p>
   {% endif %}
 </div>
-<script>
-  // Show only the input that fits the chosen rule, and submit only that one.
-  document.querySelectorAll('.archive-form').forEach(function (form) {
-    var select = form.querySelector('select[name=mode]');
-    function sync() {
-      var mode = select.value;
-      form.querySelector('.v-date').hidden = form.querySelector('.v-date').disabled = mode !== 'date';
-      form.querySelector('.v-days').hidden = form.querySelector('.v-days').disabled = mode !== 'days';
-    }
-    select.addEventListener('change', sync);
-    sync();
-  });
-</script>
 {% endblock %}
