@@ -15,7 +15,11 @@ A small self-hosted replacement for Sanebox's "train by moving" sorting. It work
 
 State (rules, folder positions, recently filed messages) is kept in a SQLite file in the data folder.
 
-## Running with Docker
+## Running on a Raspberry Pi
+
+See [deploy/DEPLOY.md](deploy/DEPLOY.md): a one-command installer pulls a prebuilt image, sets up your account and starts the sorter in dry-run mode.
+
+## Running with Docker (building from source)
 
 ```sh
 git clone https://github.com/wbvreeuwijk/inbox-sorter.git

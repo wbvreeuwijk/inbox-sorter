@@ -1,0 +1,72 @@
+# Running inbox-sorter on a Raspberry Pi
+
+Every push to `main` runs the tests and then builds a Docker image for the Pi (64-bit and 32-bit Raspberry Pi OS) and for x86. The image is published privately at `ghcr.io/wbvreeuwijk/inbox-sorter`. The Pi pulls that image, so it never has to build anything itself.
+
+## What you need
+
+- A Raspberry Pi 3, 4 or 5 running Raspberry Pi OS (64-bit recommended), with SSH access.
+- Your IMAP server name and an **app password** for your mail account. Most providers (iCloud, Fastmail, Gmail, Outlook) require an app password for IMAP when two-factor sign-in is on.
+- A GitHub token so the Pi can pull the private image. Create a classic token at <https://github.com/settings/tokens/new> with the **`read:packages`** scope (add **`repo`** if you want to download the installer with it, as below). You only need it during install.
+
+## Install
+
+On the Pi:
+
+```sh
+# Download the installer (the repo is private, so the token is needed here too)
+curl -fsSL -H "Authorization: token <YOUR_TOKEN>" \
+  https://raw.githubusercontent.com/wbvreeuwijk/inbox-sorter/main/deploy/install.sh -o install.sh
+
+bash install.sh
+```
+
+Or copy `deploy/install.sh` to the Pi any other way (for example `scp`) and run `bash install.sh`.
+
+The installer:
+
+1. Installs Docker with Docker's official script if it isn't there yet (it asks first).
+2. Logs in to the GitHub container registry with your token.
+3. Asks for your IMAP server, username and password and a web UI password, and writes them to `/opt/inbox-sorter`. Passwords go in `/opt/inbox-sorter/.env`, which only you can read.
+4. Pulls the image, checks that it can log in to your mail and lists your folders (the `@` folders are marked "used"), then starts the service in **dry-run mode**.
+
+It is safe to run again: your config, passwords and learned rules are kept.
+
+## Dry run, then go live
+
+In dry-run mode the sorter learns from your existing `@` folders and logs what it *would* move, but doesn't move mail or unsubscribe. Leave it running next to Sanebox for a day or two and compare:
+
+```sh
+cd /opt/inbox-sorter
+docker compose logs -f            # "Would move …" lines
+```
+
+Or open the web UI at `http://<pi-address>:8080` (user `admin`) and check the Rules page.
+
+When it looks right:
+
+1. Turn off Sanebox for this mail account, so the two don't fight over the same folders.
+2. Switch the sorter to live mode:
+
+   ```sh
+   cd /opt/inbox-sorter
+   sudo sed -i 's/^dry_run: true/dry_run: false/' data/config.yaml
+   docker compose restart
+   ```
+
+## Day to day
+
+| Task | Command (in `/opt/inbox-sorter`) |
+|---|---|
+| See logs | `docker compose logs -f` |
+| Update to the newest version | `docker compose pull && docker compose up -d` |
+| Change settings | `sudo nano data/config.yaml`, then `docker compose restart` |
+| List folders on the server | `docker compose run --rm inbox-sorter folders` |
+| Stop / start | `docker compose stop` / `docker compose up -d` |
+
+The service starts by itself when the Pi boots. Learned rules live in `data/inbox-sorter.sqlite3`; back up the `data` folder if you want to keep them.
+
+## Troubleshooting
+
+- **"Could not log in to the mail server"**: check the server name, port (993 for SSL) and app password in `data/config.yaml` and `.env`, then run the installer again.
+- **"denied" when pulling the image**: the token is missing the `read:packages` scope, or has expired. Run `docker login ghcr.io -u wbvreeuwijk` with a new token.
+- **Web UI not reachable**: check that the container is running (`docker compose ps`) and that port 8080 is free on the Pi.

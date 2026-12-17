@@ -106,7 +106,11 @@ def cmd_folders(config: Config, args) -> int:
     for account in config.accounts:
         if args.account and account.name != args.account:
             continue
-        mailbox = ImapMailbox(account)
+        try:
+            mailbox = ImapMailbox(account)
+        except Exception as exc:
+            print(f"{account.name}: could not log in to {account.host}: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 1
         try:
             print(f"{account.name}:")
             for folder, delim in sorted(mailbox.list_folders()):
