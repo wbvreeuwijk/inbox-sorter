@@ -16,7 +16,7 @@
     <tr>
       <td>{{ r.folder }}</td>
       <td>
-        <form method="post" class="inline" action="{{ url_for('archive_post') }}">
+        <form method="post" class="inline" action="{{ url_for('archive_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
           <input type="hidden" name="account" value="{{ account }}">
           <input type="hidden" name="folder" value="{{ r.folder }}">
           <input name="days" type="number" min="1" max="36500" placeholder="never" value="{{ r.days or '' }}" aria-label="Expiry in days for {{ r.folder }}" style="width:100px">

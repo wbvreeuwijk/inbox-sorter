@@ -102,6 +102,32 @@ def cmd_web(config: Config, args) -> int:
     return 0
 
 
+def cmd_set_password(config: Config, args) -> int:
+    import getpass
+
+    from .web import PASSWORD_FILE, hash_password
+
+    path = config.data_dir / PASSWORD_FILE
+    if args.clear:
+        path.unlink(missing_ok=True)
+        print("Removed. The web UI uses the password from .env again.")
+        return 0
+    if not sys.stdin.isatty():
+        password = sys.stdin.readline().rstrip("\r\n")
+    else:
+        password = getpass.getpass("New web UI password: ")
+        if getpass.getpass("Again: ") != password:
+            print("The passwords don't match.", file=sys.stderr)
+            return 1
+    if len(password) < 6:
+        print("Use at least 6 characters.", file=sys.stderr)
+        return 1
+    path.write_text(hash_password(password) + "\n")
+    path.chmod(0o600)
+    print(f"Saved. Log in as {config.web.username!r} with the new password; no restart needed.")
+    return 0
+
+
 def cmd_folders(config: Config, args) -> int:
     for account in config.accounts:
         if args.account and account.name != args.account:
@@ -152,6 +178,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("web", help="Run only the web UI")
 
+    setpw = sub.add_parser("set-password", help="Set the web UI password (overrides .env)")
+    setpw.add_argument("--clear", action="store_true", help="Go back to the password from .env")
+
     folders = sub.add_parser("folders", help="List the folders on the IMAP server")
     folders.add_argument("--account")
 
@@ -181,5 +210,5 @@ def main(argv: list[str] | None = None) -> int:
         level=config.log_level,
         format="%(asctime)s %(levelname)-7s %(message)s",
     )
-    handlers = {"run": cmd_run, "web": cmd_web, "folders": cmd_folders, "rules": cmd_rules}
+    handlers = {"run": cmd_run, "web": cmd_web, "set-password": cmd_set_password, "folders": cmd_folders, "rules": cmd_rules}
     return handlers[args.cmd](config, args)

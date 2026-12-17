@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import hmac
 import logging
 import secrets
@@ -53,6 +54,35 @@ def _secret_key(data_dir: Path) -> bytes:
     return key
 
 
+PASSWORD_FILE = "web-password"
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
+    return f"scrypt${salt.hex()}${digest.hex()}"
+
+
+def check_hash(password: str, stored: str) -> bool:
+    try:
+        scheme, salt, digest = stored.strip().split("$")
+        if scheme != "scrypt":
+            return False
+        actual = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), n=2**14, r=8, p=1)
+        return hmac.compare_digest(actual.hex(), digest)
+    except (ValueError, TypeError):
+        return False
+
+
+def stored_password_hash(data_dir: Path) -> str | None:
+    """A password set with `inbox-sorter set-password` overrides the one in .env."""
+    try:
+        value = (data_dir / PASSWORD_FILE).read_text().strip()
+        return value or None
+    except OSError:
+        return None
+
+
 def _safe_next(target: str | None) -> str:
     # Only redirect to a path on this site after login.
     if target and target.startswith("/") and not target.startswith("//"):
@@ -64,6 +94,8 @@ def create_app(config: Config, store: Store) -> Flask:
     app = Flask(__name__)
     app.secret_key = _secret_key(config.data_dir)
     app.config.update(
+        # A unique name, so another web app on the same Pi can't overwrite our cookie.
+        SESSION_COOKIE_NAME="inbox_sorter_session",
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         PERMANENT_SESSION_LIFETIME=dt.timedelta(days=30),
@@ -71,34 +103,59 @@ def create_app(config: Config, store: Store) -> Flask:
     web = config.web
     names = [a.name for a in config.accounts]
 
+    def password_required() -> bool:
+        return bool(web.password or stored_password_hash(config.data_dir))
+
+    def password_ok(password: str) -> bool:
+        stored = stored_password_hash(config.data_dir)
+        if stored:
+            return check_hash(password, stored)
+        return bool(web.password) and hmac.compare_digest(password.encode(), web.password.encode())
+
+    def csrf_token() -> str:
+        if "csrf" not in session:
+            session["csrf"] = secrets.token_urlsafe(24)
+        return session["csrf"]
+
+    app.jinja_env.globals["csrf_token"] = csrf_token
+
     @app.before_request
     def guard() -> Response | None:
         if request.path == "/healthz" or request.path.startswith("/static/"):
             return None
-        if request.method == "POST":
-            # Block cross-site form posts: the browser must say the form came from here.
+        if request.method == "POST" and request.endpoint != "login":
+            # Block cross-site form posts: the form must carry our token, or the
+            # browser must say the form came from this site.
+            token = request.form.get("csrf", "")
+            token_ok = bool(session.get("csrf")) and hmac.compare_digest(token, session["csrf"])
             source = request.headers.get("Origin") or request.headers.get("Referer")
-            if not source or urlsplit(source).netloc != request.host:
+            origin_ok = bool(source) and urlsplit(source).netloc == request.host
+            if not (token_ok or origin_ok):
                 abort(403)
-        if web.password and request.endpoint != "login" and not session.get("user"):
+        if password_required() and request.endpoint != "login" and not session.get("user"):
             return redirect(url_for("login", next=request.full_path.rstrip("?")))
         return None
 
     @app.route("/login", methods=["GET", "POST"])
     def login():
-        if not web.password:
+        if not password_required():
             return redirect("/")
         error = None
         if request.method == "POST":
-            user = request.form.get("username", "")
+            user = request.form.get("username", "").strip()
             password = request.form.get("password", "")
-            ok_user = hmac.compare_digest(user.encode(), web.username.encode())
-            ok_pw = hmac.compare_digest(password.encode(), web.password.encode())
+            ok_user = hmac.compare_digest(user.lower().encode(), web.username.lower().encode())
+            ok_pw = password_ok(password) or password_ok(password.strip())
             if ok_user and ok_pw:
                 session.clear()
                 session.permanent = True
                 session["user"] = user
+                log.info("Web UI login from %s", request.remote_addr)
                 return redirect(_safe_next(request.form.get("next")))
+            log.warning(
+                "Web UI login failed from %s: %s", request.remote_addr,
+                "wrong password" if ok_user else f"unknown user {user!r} (expected {web.username!r})",
+            )
             time.sleep(1)  # slow down password guessing
             error = "Wrong username or password."
         return render_template(
@@ -249,7 +306,14 @@ def create_app(config: Config, store: Store) -> Flask:
 def serve(config: Config, store: Store) -> None:
     from waitress import serve as waitress_serve
 
-    if not config.web.password:
+    if stored_password_hash(config.data_dir):
+        log.info("Web UI login: user %r, password set with `inbox-sorter set-password`", config.web.username)
+    elif config.web.password:
+        log.info(
+            "Web UI login: user %r, password from %s (%d characters)",
+            config.web.username, config.web.password_source, len(config.web.password),
+        )
+    else:
         log.warning("Web UI has no password set; anyone on your network can change rules")
     log.info("Web UI on http://%s:%d", config.web.host, config.web.port)
     waitress_serve(create_app(config, store), host=config.web.host, port=config.web.port, threads=4, _quiet=True)

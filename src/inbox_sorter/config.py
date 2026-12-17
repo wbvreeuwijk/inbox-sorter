@@ -37,6 +37,7 @@ class WebConfig:
     port: int = 8000
     username: str = "admin"
     password: str | None = None
+    password_source: str = ""  # where the password came from, for log messages
 
 
 @dataclass
@@ -88,18 +89,26 @@ class Config:
         raise ConfigError(f"No account named {name!r} in the config")
 
 
+def _clean(value: str) -> str:
+    """Drop stray whitespace (e.g. a Windows line ending) and wrapping quotes."""
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        value = value[1:-1]
+    return value
+
+
 def _resolve_password(raw: dict, name: str, required: bool = True) -> str | None:
     if raw.get("password_file"):
-        return Path(raw["password_file"]).read_text().strip()
+        return _clean(Path(raw["password_file"]).read_text())
     if raw.get("password_env"):
         value = os.environ.get(raw["password_env"])
         if value is None:
             raise ConfigError(
                 f"Account {name!r}: environment variable {raw['password_env']!r} is not set"
             )
-        return value
+        return _clean(value)
     if raw.get("password"):
-        return str(raw["password"])
+        return _clean(str(raw["password"]))
     if not required:
         return None
     raise ConfigError(
@@ -143,8 +152,13 @@ def _parse_web(raw: dict | None) -> WebConfig:
         enabled=bool(raw.get("enabled", True)),
         host=str(raw.get("host", "0.0.0.0")),
         port=int(raw.get("port", 8000)),
-        username=str(raw.get("username", "admin")),
+        username=str(raw.get("username", "admin")).strip(),
         password=_resolve_password(raw, "web", required=False),
+        password_source=(
+            f"environment variable {raw['password_env']}" if raw.get("password_env")
+            else "password_file" if raw.get("password_file")
+            else "config.yaml" if raw.get("password") else ""
+        ),
     )
 
 

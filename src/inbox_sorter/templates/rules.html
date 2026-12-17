@@ -5,7 +5,7 @@
 
 <div class="card">
   <h2>Add a rule</h2>
-  <form method="post" class="inline" action="{{ url_for('rules_post') }}">
+  <form method="post" class="inline" action="{{ url_for('rules_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
     <input type="hidden" name="account" value="{{ account }}">
     <input type="hidden" name="action" value="add">
     <select name="kind" aria-label="Rule type"><option value="sender">Sender</option><option value="domain">Domain</option></select>
@@ -35,7 +35,7 @@
       <td>{{ r.value }}</td>
       <td class="muted">{{ r.kind }}</td>
       <td>
-        <form method="post" class="inline" action="{{ url_for('rules_post') }}">
+        <form method="post" class="inline" action="{{ url_for('rules_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
           <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="action" value="update">
           <input type="hidden" name="kind" value="{{ r.kind }}"><input type="hidden" name="value" value="{{ r.value }}">
           <input type="hidden" name="f" value="{{ folder or '' }}"><input type="hidden" name="q" value="{{ q }}">
@@ -48,7 +48,7 @@
       <td class="muted">{{ r.source }}</td>
       <td class="muted">{{ r.updated_at[:16] }}</td>
       <td>
-        <form method="post" class="inline" action="{{ url_for('rules_post') }}">
+        <form method="post" class="inline" action="{{ url_for('rules_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
           <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="action" value="delete">
           <input type="hidden" name="kind" value="{{ r.kind }}"><input type="hidden" name="value" value="{{ r.value }}">
           <input type="hidden" name="f" value="{{ folder or '' }}"><input type="hidden" name="q" value="{{ q }}">

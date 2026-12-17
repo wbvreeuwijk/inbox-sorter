@@ -105,3 +105,35 @@ def test_expiry_settings(setup):
     client.post("/archive", headers=POST, data={"account": "me", "folder": "INBOX", "days": "5"})
     client.post("/archive", headers=POST, data={"account": "me", "folder": "Elsewhere", "days": "5"})
     assert store.folder_expiry("me") == {}
+
+
+def test_password_is_cleaned_and_can_be_reset(tmp_path, monkeypatch):
+    from inbox_sorter.config import load_config
+    from inbox_sorter.web import PASSWORD_FILE, hash_password
+
+    monkeypatch.setenv("IMAP_PW", "x")
+    monkeypatch.setenv("WEB_PASSWORD", "'secret1'\r")  # quotes and a Windows line ending
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("web: {password_env: WEB_PASSWORD}\naccounts: [{name: a, host: h, username: u, password_env: IMAP_PW}]\n")
+    config = load_config(cfg)
+    assert config.web.password == "secret1"
+
+    client = create_app(config, Store(":memory:")).test_client()
+    assert client.post("/login", data={"username": " Admin ", "password": "secret1"}).status_code == 302
+    assert client.get("/").status_code == 200
+
+    # A password set with `inbox-sorter set-password` replaces the one from .env.
+    (tmp_path / PASSWORD_FILE).write_text(hash_password("newpass1"))
+    client2 = create_app(config, Store(":memory:")).test_client()
+    assert b"Wrong" in client2.post("/login", data={"username": "admin", "password": "secret1"}).data
+    assert client2.post("/login", data={"username": "admin", "password": "newpass1"}).status_code == 302
+
+
+def test_forms_work_without_origin_header_using_the_token(setup):
+    client, store = setup
+    page = client.get("/rules?account=me").data.decode()
+    token = page.split('name="csrf" value="')[1].split('"')[0]
+    data = {"account": "me", "action": "add", "kind": "sender", "value": "a@b.com", "folder": "@SaneLater"}
+    assert client.post("/rules", data=data).status_code == 403  # neither token nor origin
+    assert client.post("/rules", data={**data, "csrf": token}).status_code == 302
+    assert store.get_rule("me", "sender", "a@b.com").folder == "@SaneLater"

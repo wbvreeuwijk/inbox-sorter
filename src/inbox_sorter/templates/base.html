@@ -25,7 +25,7 @@
   </form>
   {% endif %}
   {% if session.get('user') %}
-  <form method="post" action="{{ url_for('logout') }}" class="logout" {% if accounts|length <= 1 %}style="margin-left:auto"{% endif %}>
+  <form method="post" action="{{ url_for('logout') }}" class="logout" {% if accounts|length <= 1 %}style="margin-left:auto"{% endif %}><input type="hidden" name="csrf" value="{{ csrf_token() }}">
     <button>Log out</button>
   </form>
   {% endif %}

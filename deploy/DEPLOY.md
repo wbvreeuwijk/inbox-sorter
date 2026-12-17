@@ -69,4 +69,5 @@ The service starts by itself when the Pi boots. Learned rules live in `data/inbo
 
 - **"Could not log in to the mail server"**: check the server name, port (993 for SSL) and app password in `data/config.yaml` and `.env`, then run the installer again.
 - **"denied" when pulling the image**: the token is missing the `read:packages` scope, or has expired. Run `docker login ghcr.io -u wbvreeuwijk` with a new token.
+- **Web UI password doesn't work**: the log shows which password the web UI uses and how long it is (`docker compose logs | grep "Web UI login"`), and each failed login says whether the username or the password was wrong. To set a new password without editing files, run `docker compose exec -it inbox-sorter inbox-sorter set-password`. It takes effect right away and overrides `.env`. `set-password --clear` goes back to the `.env` password.
 - **Web UI not reachable**: check that the container is running (`docker compose ps`) and that port 8000 is free on the Pi.
