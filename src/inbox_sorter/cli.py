@@ -11,7 +11,7 @@ import threading
 
 from .config import Config, ConfigError, load_config
 from .db import Store
-from .mailbox import ImapMailbox, Reconnect
+from .mailbox import ImapMailbox, Reconnect, is_at_folder
 from .sorter import Sorter
 from .unsubscribe import Unsubscriber
 
@@ -109,8 +109,9 @@ def cmd_folders(config: Config, args) -> int:
         mailbox = ImapMailbox(account)
         try:
             print(f"{account.name}:")
-            for folder in sorted(mailbox.list_folders()):
-                print(f"  {folder}")
+            for folder, delim in sorted(mailbox.list_folders()):
+                mark = "  (used)" if is_at_folder(folder, delim) else ""
+                print(f"  {folder}{mark}")
         finally:
             mailbox.close()
     return 0

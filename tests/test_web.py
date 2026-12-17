@@ -13,6 +13,7 @@ def setup(tmp_path):
     acct = AccountConfig(name="me", host="h", username="u", password="p",
                          training_folders=["@SaneLater"], blackhole_folder="@SaneBlackHole")
     config = Config(data_dir=tmp_path, accounts=[acct], web=WebConfig(password="pw"))
+    store.set_account_folders("me", ["INBOX", "@SaneLater", "@SaneBlackHole"], "@SaneBlackHole")
     app = create_app(config, store)
     app.testing = True
     return app.test_client(), store
@@ -57,8 +58,9 @@ def test_add_update_delete_rule(setup):
 
 def test_rejects_unknown_folder_and_cross_site_posts(setup):
     client, store = setup
-    data = {"account": "me", "action": "add", "kind": "sender", "value": "a@b.com", "folder": "Elsewhere"}
-    assert client.post("/rules", headers=POST, data=data).status_code == 400
+    data = {"account": "me", "action": "add", "kind": "sender", "value": "a@b.com", "folder": "Archive"}
+    client.post("/rules", headers=POST, data=data)
+    assert store.get_rule("me", "sender", "a@b.com") is None
     data["folder"] = "@SaneLater"
     assert client.post("/rules", headers={**AUTH, "Origin": "https://evil.example"}, data=data).status_code == 403
     assert client.post("/rules", headers=AUTH, data=data).status_code == 403

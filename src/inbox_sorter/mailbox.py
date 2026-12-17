@@ -30,6 +30,15 @@ class Message:
     list_unsubscribe_post: str = ""
 
 
+def leaf_name(name: str, delimiter: str) -> str:
+    """'INBOX.@SaneLater' with '.' -> '@SaneLater'."""
+    return name.rsplit(delimiter, 1)[-1] if delimiter else name
+
+
+def is_at_folder(name: str, delimiter: str) -> bool:
+    return leaf_name(name, delimiter).startswith("@")
+
+
 class Reconnect(Exception):
     """The connection is in an unknown state; reconnect without backing off."""
 
@@ -47,7 +56,8 @@ class Mailbox(Protocol):
     def move(self, folder: str, uids: list[int], dest: str) -> None:
         """Move messages from one folder to another."""
 
-    def list_folders(self) -> list[str]: ...
+    def list_folders(self) -> list[tuple[str, str]]:
+        """Return (name, hierarchy delimiter) for every selectable folder."""
 
     def wait_for_changes(self, folder: str, timeout: int) -> None:
         """Block until the folder changes or the timeout passes."""
@@ -155,8 +165,15 @@ class ImapMailbox:
             else:
                 self.client.expunge()
 
-    def list_folders(self) -> list[str]:
-        return [name for _flags, _delim, name in self.client.list_folders()]
+    def list_folders(self) -> list[tuple[str, str]]:
+        result = []
+        for flags, delim, name in self.client.list_folders():
+            if b"\\Noselect" in flags or b"\\NonExistent" in flags:
+                continue
+            if isinstance(delim, bytes):
+                delim = delim.decode()
+            result.append((name, delim or ""))
+        return result
 
     def wait_for_changes(self, folder: str, timeout: int) -> None:
         if not self._has_idle:

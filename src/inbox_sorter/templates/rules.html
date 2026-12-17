@@ -15,7 +15,8 @@
     <button class="primary">Add</button>
   </form>
   <p class="muted" style="margin:8px 0 0">A sender rule beats a domain rule. A domain rule also covers its subdomains.
-    {% if blackhole %}Rules pointing at {{ blackhole }} send mail to the trash.{% endif %}</p>
+    Only the inbox and folders starting with @ can be used.
+    {% if blackhole %}Rules pointing at {{ blackhole }} block the sender{% if trash %} and send their mail to {{ trash }}{% endif %}.{% endif %}</p>
 </div>
 
 <div class="card">

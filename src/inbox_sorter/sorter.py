@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from . import db
 from .config import AccountConfig
 from .db import Store
-from .mailbox import Mailbox, Message
+from .mailbox import Mailbox, Message, is_at_folder, leaf_name
 from .unsubscribe import Result
 
 log = logging.getLogger(__name__)
@@ -51,12 +51,55 @@ class Sorter:
         self.dry_run = dry_run
         self.unsubscriber = unsubscriber
         self.name = account.name
+        self.folders: list[str] = []  # the @-folders in use
+        self.blackhole: str | None = None
+        self._warned: set[str] = set()
+
+    # --- folders ---------------------------------------------------------
+
+    def refresh_folders(self) -> None:
+        """Find the @-folders on the server. Nothing else is learned from or filed into."""
+        found = [(n, d) for n, d in self.mailbox.list_folders() if is_at_folder(n, d)]
+        wanted = self.account.training_folders
+        if wanted:
+            selected = [n for n, d in found if n in wanted or leaf_name(n, d) in wanted]
+            for name in wanted:
+                if not any(name in (n, leaf_name(n, d)) for n, d in found):
+                    self._warn_once(f"Ignoring training folder {name!r}: no such folder starting with '@'")
+        else:
+            selected = [n for n, _ in found]
+        blackhole = None
+        if self.account.blackhole_folder:
+            blackhole = next(
+                (n for n, d in found if self.account.blackhole_folder in (n, leaf_name(n, d))), None
+            )
+            if blackhole and blackhole not in selected:
+                selected.append(blackhole)
+        if selected != self.folders or blackhole != self.blackhole:
+            log.info("[%s] Using folders: %s", self.name, ", ".join(selected) or "(none)")
+            if blackhole:
+                log.info("[%s] Black hole: %s", self.name, blackhole)
+        self.folders, self.blackhole = selected, blackhole
+        self.store.set_account_folders(self.name, [self.account.inbox] + selected, blackhole)
+
+    def allowed(self, folder: str) -> bool:
+        return folder == self.account.inbox or folder in self.folders
+
+    def _warn_once(self, message: str) -> None:
+        if message not in self._warned:
+            self._warned.add(message)
+            log.warning("[%s] %s", self.name, message)
 
     # --- rules -----------------------------------------------------------
 
     def apply_config_rules(self) -> None:
+        if not self.folders:
+            self.refresh_folders()
         for rule in self.account.rules:
             kind, value = ("sender", rule.sender) if rule.sender else ("domain", rule.domain)
+            if not self.allowed(rule.folder):
+                self._warn_once(f"Ignoring config rule for {value}: {rule.folder!r} is not an @-folder")
+                continue
             if self.store.set_rule(self.name, kind, value, rule.folder, "config"):
                 log.info("[%s] Config rule: %s %s -> %s", self.name, kind, value, rule.folder)
 
@@ -75,7 +118,7 @@ class Sorter:
     def destination(self, rule_folder: str) -> str:
         """Black-holed mail goes to the trash when a trash folder is set."""
         acct = self.account
-        if rule_folder == acct.blackhole_folder and acct.trash_folder:
+        if rule_folder == self.blackhole and acct.trash_folder:
             return acct.trash_folder
         return rule_folder
 
@@ -124,7 +167,7 @@ class Sorter:
     # --- one cycle -------------------------------------------------------
 
     def scan_training_folders(self, report: CycleReport) -> None:
-        for folder in self.account.watched_folders:
+        for folder in self.folders:
             messages, bootstrap = self._new_messages(folder, self.account.bootstrap_limit)
             if bootstrap:
                 log.info(
@@ -145,7 +188,7 @@ class Sorter:
                 if msg.message_id:
                     self.store.forget_filed(self.name, msg.message_id)
                 user_moved.append(msg)
-            if folder == self.account.blackhole_folder and user_moved:
+            if folder == self.blackhole and user_moved:
                 self._handle_blackhole(folder, user_moved, report)
             self._commit(folder, messages)
 
@@ -195,12 +238,16 @@ class Sorter:
                 report.moved_back += 1
                 continue
             rule_folder = self.folder_for(msg.sender)
-            if rule_folder and rule_folder != inbox:
-                to_move[rule_folder].append(msg)
+            if not rule_folder or rule_folder == inbox:
+                continue
+            if not self.allowed(rule_folder):
+                self._warn_once(f"Not filing into {rule_folder!r}: it is not an @-folder on the server")
+                continue
+            to_move[rule_folder].append(msg)
 
         for rule_folder, batch in to_move.items():
             dest = self.destination(rule_folder)
-            action = db.TRASHED if rule_folder == self.account.blackhole_folder else db.MOVED
+            action = db.TRASHED if rule_folder == self.blackhole else db.MOVED
             for msg in batch:
                 log.info(
                     "[%s] %s %s -> %s: %s",
@@ -219,6 +266,7 @@ class Sorter:
 
     def run_cycle(self) -> CycleReport:
         report = CycleReport()
+        self.refresh_folders()
         self.scan_training_folders(report)
         self.sort_inbox(report)
         if report.learned or report.total_moved or report.moved_back or report.unsubscribed:

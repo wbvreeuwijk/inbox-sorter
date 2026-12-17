@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 from dataclasses import dataclass
@@ -33,6 +34,12 @@ CREATE TABLE IF NOT EXISTS filed (
     folder     TEXT NOT NULL,
     filed_at   TEXT NOT NULL DEFAULT (datetime('now')),
     PRIMARY KEY (account, message_id)
+);
+
+CREATE TABLE IF NOT EXISTS account_folders (
+    account   TEXT PRIMARY KEY,
+    folders   TEXT NOT NULL,      -- JSON list: inbox first, then the @-folders
+    blackhole TEXT
 );
 
 CREATE TABLE IF NOT EXISTS events (
@@ -157,6 +164,26 @@ class Store:
                 (account,),
             ).fetchall()
         return {r["folder"]: r["n"] for r in rows}
+
+    # --- folders in use (written by the sorter, read by the web UI) ---------
+
+    def set_account_folders(self, account: str, folders: list[str], blackhole: str | None) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO account_folders (account, folders, blackhole) VALUES (?, ?, ?)
+                   ON CONFLICT (account) DO UPDATE SET
+                     folders=excluded.folders, blackhole=excluded.blackhole""",
+                (account, json.dumps(folders), blackhole),
+            )
+
+    def get_account_folders(self, account: str) -> tuple[list[str], str | None]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT folders, blackhole FROM account_folders WHERE account=?", (account,)
+            ).fetchone()
+        if not row:
+            return [], None
+        return json.loads(row["folders"]), row["blackhole"]
 
     # --- folder state ----------------------------------------------------
 

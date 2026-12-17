@@ -4,12 +4,12 @@ A small self-hosted replacement for Sanebox's "train by moving" sorting. It work
 
 ## How it works
 
-- **Training folders.** You pick folders such as `@SaneLater` and `@SaneNews`. When you move a message into one of them, the sorter remembers the sender and files their future mail there.
+- **Training folders.** Only folders whose name starts with `@` (such as `@SaneLater` and `@SaneNews`) are used. The sorter finds them on the server by itself, including new ones you create later. When you move a message into one of them, the sorter remembers the sender and files their future mail there. Other folders are never learned from or filed into.
 - **Retraining.** Moving a filed message back to the inbox, or into another training folder, updates the rule.
 - **New mail.** The sorter watches the inbox with IMAP IDLE and moves mail from known senders right away. Mail from unknown senders stays in the inbox.
 - **Starting from Sanebox.** Sanebox has no export, so on first start the sorter reads the newest messages already in your training folders (up to `bootstrap_limit` per folder) and seeds rules from them. Existing inbox mail is never touched.
 - **Rules.** Learned rules are per sender address. You can also add fixed sender or domain rules in the config or with the CLI. A sender rule beats a domain rule, and a domain rule covers subdomains.
-- **One-click unsubscribe.** Moving a message into the black-hole folder (for example `@SaneBlackHole`) blocks the sender, so their future mail goes straight to the trash. The sorter also unsubscribes, using the message's `List-Unsubscribe` header: a one-click HTTPS request (RFC 8058) when the sender supports it, otherwise an unsubscribe email if you've configured SMTP. When a sender only offers a web page, the web UI lists the link so you can finish it yourself. Restoring a message from the trash to the inbox unblocks the sender.
+- **One-click unsubscribe.** Moving a message into the black-hole folder (for example `@SaneBlackHole`) blocks the sender, so their future mail goes straight to the black hole (or on to your trash, if you set `trash_folder`). The sorter also unsubscribes, using the message's `List-Unsubscribe` header: a one-click HTTPS request (RFC 8058) when the sender supports it, otherwise an unsubscribe email if you've configured SMTP. When a sender only offers a web page, the web UI lists the link so you can finish it yourself. Moving a black-holed message back to the inbox unblocks the sender.
 - **Web UI.** Browse, add, change and delete rules, see how much was filed per day and per folder, how often you moved something back, and the unsubscribe log. It runs on port 8080 with a basic-auth login.
 - **Dry run.** The default config logs what it would move without moving anything. Training still happens, so you can run it next to Sanebox and compare.
 

@@ -32,25 +32,28 @@ accounts:
     password_env: PERSONAL_IMAP_PASSWORD
 
     inbox: INBOX
-    # Moving a message into one of these folders teaches the sorter to send
-    # future mail from that sender there. Moving it back to the inbox undoes it.
-    # Use the exact names that `inbox-sorter folders` prints, for example
-    # "INBOX.@SaneLater" on some servers.
-    training_folders:
-      - "@SaneLater"
-      - "@SaneNews"
+    # Only folders whose name starts with "@" (like @SaneLater) are used.
+    # Every such folder on the server is found automatically, including new
+    # ones you create later. Moving a message into one teaches the sorter to
+    # file that sender there; moving it back to the inbox undoes it. Other
+    # folders are never learned from or filed into.
+    # To use only some of the @-folders, list them here:
+    # training_folders:
+    #   - "@SaneLater"
+    #   - "@SaneNews"
 
     # On first start, rules are seeded from up to this many of the newest
     # messages already in each training folder (your existing Sanebox sorting).
     bootstrap_limit: 1000
 
     # One-click unsubscribe. Moving a message here blocks the sender: their
-    # future mail goes straight to trash_folder, and the sorter unsubscribes
-    # using the message's List-Unsubscribe header. Leave trash_folder out to
-    # keep black-holed mail in the black-hole folder instead.
+    # future mail goes straight to this folder, and the sorter unsubscribes
+    # using the message's List-Unsubscribe header.
     blackhole_folder: "@SaneBlackHole"
-    trash_folder: Trash
     unsubscribe: true
+    # Optional: move black-holed mail on to your trash. This is the only
+    # folder without an "@" that the sorter will ever move mail into.
+    # trash_folder: Trash
 
     # Optional: needed only for senders that offer unsubscribe by email
     # rather than a one-click link. Username and password default to the
@@ -64,4 +67,4 @@ accounts:
     # also covers subdomains. These are re-applied on every start.
     rules:
       - domain: example-shop.com
-        folder: "@SaneLater"
+        folder: "@SaneLater"   # must be the inbox or an @-folder

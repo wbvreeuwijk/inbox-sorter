@@ -108,7 +108,7 @@ def create_app(config: Config, store: Store) -> Flask:
         account = current_account()
         folder = request.args.get("folder") or None
         q = (request.args.get("q") or "").strip() or None
-        acct = config.account(account)
+        folders, blackhole = store.get_account_folders(account)
         items = store.list_rules(account, folder, q)
         return render_template(
             "rules.html",
@@ -116,14 +116,15 @@ def create_app(config: Config, store: Store) -> Flask:
             folder=folder,
             q=q or "",
             rules=items,
-            folders=acct.target_folders,
-            blackhole=acct.blackhole_folder,
+            folders=folders or [config.account(account).inbox],
+            blackhole=blackhole,
+            trash=config.account(account).trash_folder,
         )
 
     @app.post("/rules")
     def rules_post():
         account = current_account()
-        acct = config.account(account)
+        allowed, _ = store.get_account_folders(account)
         action = request.form.get("action")
         kind = request.form.get("kind")
         value = (request.form.get("value") or "").strip().lower().lstrip("@")
@@ -133,8 +134,9 @@ def create_app(config: Config, store: Store) -> Flask:
         elif kind == "sender" and "@" not in value:
             flash(f"{value!r} is not an email address. Use a domain rule for whole domains.", "error")
         elif action in ("add", "update"):
-            if folder not in acct.target_folders:
-                abort(400)
+            if folder not in allowed:
+                flash(f"{folder} can't be used: only the inbox and folders starting with @.", "error")
+                return redirect(url_for("rules", account=account))
             store.set_rule(account, kind, value, folder, "manual")
             flash(f"{kind.capitalize()} {value} now goes to {folder}.", "ok")
         elif action == "delete":

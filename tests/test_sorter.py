@@ -48,7 +48,7 @@ class FakeMailbox:
             self.user_move(folder, uid, dest)
 
     def list_folders(self):
-        return list(self.folders)
+        return [(f, "/") for f in self.folders]
 
     def wait_for_changes(self, folder, timeout):
         pass
@@ -76,7 +76,7 @@ def make(store, mailbox=None, dry_run=False, rules=(), unsubscriber=None, trash=
     mailbox = mailbox or FakeMailbox(["INBOX", LATER, NEWS, BLACKHOLE, TRASH])
     account = AccountConfig(
         name="test", host="imap.test", username="u", password="p",
-        training_folders=[LATER, NEWS], bootstrap_limit=100, rules=list(rules),
+        bootstrap_limit=100, rules=list(rules),
         blackhole_folder=BLACKHOLE, trash_folder=trash,
     )
     return Sorter(account, mailbox, store, dry_run, unsubscriber), mailbox
@@ -306,3 +306,41 @@ def test_stats_events_are_logged(store):
     totals = store.action_totals("test", 7)
     assert totals["moved"] == 1 and totals["learned"] == 1
     assert store.folder_counts("test", 7, ("moved",)) == [(LATER, 1)]
+
+
+def test_only_at_folders_are_learned_from_or_filed_into(store):
+    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, "Archive", "Work/@Clients", TRASH]))
+    mb.deliver("Archive", "old@archive.com")
+    sorter.run_cycle()
+    assert sorter.folders == [LATER, "Work/@Clients"]
+    assert sorter.folder_for("old@archive.com") is None  # Archive is never learned from
+
+    uid = mb.deliver("INBOX", "client@acme.com")
+    sorter.run_cycle()
+    mb.user_move("INBOX", uid, "Work/@Clients")
+    uid2 = mb.deliver("INBOX", "boss@work.com")
+    sorter.run_cycle()
+    mb.user_move("INBOX", uid2, "Archive")
+    sorter.run_cycle()
+    assert sorter.folder_for("client@acme.com") == "Work/@Clients"
+    assert store.get_rule("test", "sender", "boss@work.com") is None
+
+    # A rule pointing at a non-@ folder (e.g. added by hand) is never applied.
+    store.set_rule("test", "sender", "x@y.com", "Archive", "manual")
+    mb.deliver("INBOX", "x@y.com")
+    sorter.run_cycle()
+    assert mb.find("INBOX", "x@y.com") and not mb.find("Archive", "x@y.com")
+
+
+def test_config_rules_for_non_at_folders_are_ignored(store):
+    sorter, _ = make(store, rules=[ManualRule(folder="Archive", domain="a.com")])
+    sorter.apply_config_rules()
+    assert sorter.folder_for("x@a.com") is None
+
+
+def test_training_folders_setting_limits_the_at_folders(store):
+    sorter, mb = make(store)
+    sorter.account.training_folders = [LATER]
+    sorter.refresh_folders()
+    assert sorter.folders == [LATER, BLACKHOLE]  # the black hole is always watched
+    assert store.get_account_folders("test") == (["INBOX", LATER, BLACKHOLE], BLACKHOLE)

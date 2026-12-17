@@ -49,27 +49,20 @@ class AccountConfig:
     ssl: bool = True
     starttls: bool = False
     inbox: str = "INBOX"
+    # Only folders whose name starts with "@" are ever learned from or filed
+    # into. By default every such folder on the server is used; set this to
+    # use only some of them.
     training_folders: list[str] = field(default_factory=list)
     bootstrap_limit: int = 1000
     rules: list[ManualRule] = field(default_factory=list)
     # Moving mail here blocks the sender and unsubscribes where possible.
-    blackhole_folder: str | None = None
-    # Where black-holed mail ends up. Without it, mail stays in blackhole_folder.
+    blackhole_folder: str | None = "@SaneBlackHole"
+    # Optional: send black-holed mail on to this folder (the one exception to
+    # the "@" rule). Without it, black-holed mail stays in blackhole_folder.
     trash_folder: str | None = None
     unsubscribe: bool = True
     smtp: SmtpConfig | None = None
 
-    @property
-    def watched_folders(self) -> list[str]:
-        folders = list(self.training_folders)
-        if self.blackhole_folder and self.blackhole_folder not in folders:
-            folders.append(self.blackhole_folder)
-        return folders
-
-    @property
-    def target_folders(self) -> list[str]:
-        """Every folder a rule may point at."""
-        return [self.inbox] + self.watched_folders
 
 
 @dataclass
@@ -178,7 +171,7 @@ def load_config(path: str | Path) -> Config:
                 training_folders=list(item.get("training_folders") or []),
                 bootstrap_limit=int(item.get("bootstrap_limit", 1000)),
                 rules=[_parse_rule(r, name) for r in item.get("rules") or []],
-                blackhole_folder=item.get("blackhole_folder"),
+                blackhole_folder=item.get("blackhole_folder", "@SaneBlackHole") or None,
                 trash_folder=item.get("trash_folder"),
                 unsubscribe=bool(item.get("unsubscribe", True)),
                 smtp=_parse_smtp(item.get("smtp"), item, password),
