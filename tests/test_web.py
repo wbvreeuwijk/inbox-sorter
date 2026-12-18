@@ -232,3 +232,14 @@ def test_checkboxes_save_like_a_browser_sends_them(setup):
     assert settings.get(store, "me", "ollama") is True
     assert settings.get(store, "me", "digest_enabled") is True
     assert settings.get(store, "me", "cc_folder") is False
+
+
+def test_favicon_is_served_without_login(tmp_path):
+    from inbox_sorter.config import AccountConfig, Config, WebConfig
+    store = Store(":memory:")
+    acct = AccountConfig(name="me", host="h", username="u", password="p")
+    client = create_app(Config(data_dir=tmp_path, accounts=[acct], web=WebConfig(password="pw")), store).test_client()
+    r = client.get("/favicon.ico")
+    assert r.status_code == 200 and r.data[:4] == b"\x00\x00\x01\x00"
+    assert client.get("/static/favicon.svg").status_code == 200
+    assert b"favicon.svg" in client.get("/login").data

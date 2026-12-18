@@ -142,7 +142,7 @@ def create_app(config: Config, store: Store) -> Flask:
 
     @app.before_request
     def guard() -> Response | None:
-        if request.path == "/healthz" or request.path.startswith("/static/"):
+        if request.path in ("/healthz", "/favicon.ico") or request.path.startswith("/static/"):
             return None
         if request.method == "POST" and request.endpoint != "login":
             # Block cross-site form posts: the form must carry our token, or the
@@ -224,6 +224,10 @@ def create_app(config: Config, store: Store) -> Flask:
     def globals_() -> dict:
         return {"accounts": my_accounts(), "dry_run": config.dry_run, "is_admin": is_admin(),
                 "user": current_user()}
+
+    @app.get("/favicon.ico")
+    def favicon():
+        return app.send_static_file("favicon.ico")
 
     @app.get("/healthz")
     def healthz():
