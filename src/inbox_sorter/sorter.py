@@ -38,6 +38,7 @@ AI_SEED_PER_FOLDER = 150  # examples read from each folder when the model starts
 ARCHIVE_NAME = "@SaneArchive"
 LATER_NAME = "@SaneLater"
 NEWS_NAME = "@SaneNews"
+BULK_NAME = "@SaneBulk"  # receipts and invoices
 CC_NAME = "@SaneCC"
 NOREPLIES_NAME = "@SaneNoReplies"
 TOMORROW_NAME = "@SaneTomorrow"
@@ -457,6 +458,13 @@ class Sorter:
             return self.cc_folder, "you were on CC", db.CC_SORTED
         if rule_folder == inbox:
             return None, "", ""
+        if self.setting("content_categories") and self._stranger(msg):
+            if classifier.is_receipt(msg.subject, text) and self._leaf_folder(BULK_NAME):
+                return self._leaf_folder(BULK_NAME), "receipt or invoice", db.AUTO_SORTED
+            if self._leaf_folder(NEWS_NAME) and classifier.is_newsletter(
+                msg.subject, text, msg.list_unsubscribe, msg.list_id, msg.precedence
+            ):
+                return self._leaf_folder(NEWS_NAME), "newsletter", db.AUTO_SORTED
         if self._ai_applies(msg):
             pred = self.ai_predict(msg, text)
             if pred:
@@ -482,7 +490,7 @@ class Sorter:
         messages, _ = self._new_messages(inbox, bootstrap_limit=None)
         self._note_replies(messages)
         texts: dict[int, str] = {}
-        if messages and self.ai_mode() != "off":
+        if messages and (self.ai_mode() != "off" or self.setting("content_categories")):
             texts = self.mailbox.fetch_text(inbox, [m.uid for m in messages])
         to_move: dict[str, list[tuple[Message, str, str]]] = defaultdict(list)
         for msg in messages:
@@ -584,10 +592,14 @@ class Sorter:
         """Folders the model may learn and pick: the inbox and the ordinary @-folders."""
         return [self.account.inbox] + [f for f in self.folders if f not in (self.blackhole, self.later)]
 
-    def _ai_applies(self, msg: Message) -> bool:
-        if self.ai_mode() == "off" or not msg.sender or msg.sender in self.own_addresses:
+    def _stranger(self, msg: Message) -> bool:
+        """Not you and not someone you've written to (their mail stays in the inbox)."""
+        if not msg.sender or msg.sender in self.own_addresses:
             return False
-        return not self.store.is_contact(self.name, msg.sender)  # people you write to stay put
+        return not self.store.is_contact(self.name, msg.sender)
+
+    def _ai_applies(self, msg: Message) -> bool:
+        return self.ai_mode() != "off" and self._stranger(msg)
 
     def _tokens(self, msg: Message, text: str) -> list[str]:
         return classifier.features(msg.subject, text, msg.sender, is_bulk(msg))

@@ -28,6 +28,7 @@ SETTINGS = (
     Setting("blackhole_grace_days", "Black hole grace period (days)", "With a trash folder set, black-holed mail stays in the black hole this many days before going to the trash. 0 sends it straight to the trash.", "int", 7, 0, 365),
     Setting("auto_replies", "Move automatic replies", "Move out-of-office and other automatic replies to @SaneLater.", "bool", True),
     Setting("cc_folder", "Use @SaneCC", "Move mail where you are only on CC to @SaneCC (when that folder exists).", "bool", True),
+    Setting("content_categories", "Spot newsletters and receipts", "Mail from senders without a rule that is clearly a newsletter goes to @SaneNews, and clearly a receipt or invoice to @SaneBulk (when those folders exist).", "bool", True),
     Setting("ai_mode", "Local AI model", "Reads subject and body of mail from senders without a rule and files it like you would. Suggest only logs its guesses on the Activity page, so you can check it first.", "choice", "suggest",
             choices=(("off", "Off"), ("suggest", "Suggest only (log guesses)"), ("on", "On (file mail)"))),
     Setting("ai_confidence", "AI confidence needed (%)", "The model only acts when it is at least this sure. Higher means fewer mistakes but less sorted.", "int", 85, 50, 99),

@@ -150,8 +150,9 @@ def test_moving_mail_teaches_the_model(store):
     assert store.ai_sample_counts("test")[LATER] == before + 1
 
 
-def test_off_reads_no_text(store):
+def test_off_reads_no_text_when_content_checks_are_off_too(store):
     sorter, mb = setup_ai(store, mode="off")
+    store.set_setting("test", "content_categories", "0")
     assert store.ai_sample_counts("test") == {}
     mb.fetch_text = lambda *a: pytest.fail("text should not be fetched")
     deliver_text(mb, "promo@newshop.com", "deals", "Big sale")
@@ -205,3 +206,37 @@ def test_ollama_client_parses_answers(monkeypatch):
 
     monkeypatch.setattr(ollama.urllib.request, "urlopen", broken)
     assert client.classify(["INBOX"], "a@b.com", "x", "y") is None
+
+
+def test_clear_receipts_and_newsletters():
+    from inbox_sorter.classifier import is_newsletter, is_receipt
+    assert is_receipt("Je bestelling #1234 is bevestigd", "Totaal: € 49,95 incl. btw")
+    assert is_receipt("Invoice INV-77", "Amount due: $12.00")
+    assert not is_receipt("Invoice", "see attached")  # no money or order details
+    assert not is_receipt("Lunch?", "Total of 3 people, 12,50 €")  # subject says nothing
+    body = "Our weekly newsletter. View this in your browser. Unsubscribe here."
+    assert is_newsletter("Weekly news", body, "<https://x/u>", "", "")
+    assert is_newsletter("Hello", "hi", "<https://x/u>", "<list.x>", "bulk")
+    assert not is_newsletter("Weekly news", body, "", "<list.x>", "bulk")  # no unsubscribe header
+    assert not is_newsletter("Your order", "hi", "<https://x/u>", "", "")  # one sign only
+
+
+def test_content_checks_file_strangers_before_the_ai(store):
+    mb = FakeMailbox(["INBOX", "@SaneBulk", NEWS, FALLBACK, BLACKHOLE, "Trash"])
+    sorter, mb = make(store, mb, unknown="strict")
+    store.set_setting("test", "ai_mode", "off")
+    sorter.run_cycle()
+    deliver_text(mb, "shop@store.nl", "Bedankt! Totaal € 19,99. Bestelnummer 5521.", "Orderbevestiging 5521")
+    mid = deliver_text(mb, "news@paper.com", "Our newsletter. Unsubscribe here.", "This week")
+    uid = next(u for u, m in mb.folders["INBOX"].items() if m.message_id == mid)
+    mb.folders["INBOX"][uid] = dataclasses.replace(mb.folders["INBOX"][uid], list_unsubscribe="<https://p/u>")
+    deliver_text(mb, "promo@ads.com", "buy now", "Sale")  # just bulk-ish text: fallback
+    store.add_contacts("test", {"friend@shop.nl"})
+    deliver_text(mb, "friend@shop.nl", "Totaal € 5,00", "Your order")  # contacts stay
+    sorter.run_cycle()
+    assert mb.find("@SaneBulk", "shop@store.nl")
+    assert mb.find(NEWS, "news@paper.com")
+    assert mb.find(FALLBACK, "promo@ads.com")
+    assert mb.find("INBOX", "friend@shop.nl")
+    details = {e["sender"]: e["detail"] for e in store.recent_events("test")}
+    assert details["shop@store.nl"] == "receipt or invoice" and details["news@paper.com"] == "newsletter"

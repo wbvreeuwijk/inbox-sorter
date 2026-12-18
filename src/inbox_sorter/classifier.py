@@ -138,3 +138,44 @@ class Model:
             if t.startswith("s:") and count >= max(2, docs // 20)
         ]
         return [w for _, w in sorted(scored, reverse=True)[:n]]
+
+
+# --- clear-cut categories -------------------------------------------------
+# Deliberately strict: only mail that is obviously a receipt or a newsletter.
+
+_RECEIPT_SUBJECT = re.compile(
+    r"\b(invoice|receipt|factuur|facturen|kwitantie|betaalbewijs|aankoopbewijs|orderbevestiging|"
+    r"bestelbevestiging|order confirm\w*|purchase confirm\w*|payment (received|confirm\w*|receipt)|"
+    r"betalingsbevestiging|betaling ontvangen|your order|je bestelling|uw bestelling|bon voor|"
+    r"credit ?nota|tax invoice)\b",
+    re.IGNORECASE,
+)
+_RECEIPT_BODY = re.compile(
+    r"(€|eur\b|\$|usd\b|£)\s?\d|\d+[.,]\d{2}\s?(€|eur\b)|\b(total|totaal|subtotal|subtotaal|amount due|"
+    r"te betalen|bedrag|btw|vat|order ?(number|nummer|nr)|bestelnummer|factuurnummer|invoice (number|no))\b",
+    re.IGNORECASE,
+)
+_UNSUB_WORDS = re.compile(r"\b(unsubscribe|uitschrijven|afmelden|opt[ -]?out)\b", re.IGNORECASE)
+_NEWSLETTER_WORDS = re.compile(
+    r"\b(newsletter|nieuwsbrief|view (it |this )?(in|online in) (your|a|the) browser|bekijk (deze e-?mail |deze mail )?"
+    r"(in je|in uw|online)|online bekijken|weekly digest|monthly update)\b",
+    re.IGNORECASE,
+)
+
+
+def is_receipt(subject: str, body: str) -> bool:
+    """An invoice, receipt, order or payment confirmation: a telling subject and money or order details."""
+    return bool(_RECEIPT_SUBJECT.search(subject)) and bool(_RECEIPT_BODY.search(body[:MAX_BODY_CHARS]))
+
+
+def is_newsletter(subject: str, body: str, list_unsubscribe: str, list_id: str, precedence: str) -> bool:
+    """Bulk mail with an unsubscribe header plus at least two more newsletter signs."""
+    if not list_unsubscribe:
+        return False
+    signs = sum((
+        bool(list_id),
+        precedence in ("bulk", "list"),
+        bool(_UNSUB_WORDS.search(body)),
+        bool(_NEWSLETTER_WORDS.search(subject) or _NEWSLETTER_WORDS.search(body)),
+    ))
+    return signs >= 2

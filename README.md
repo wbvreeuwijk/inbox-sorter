@@ -9,7 +9,7 @@ A small self-hosted replacement for Sanebox's "train by moving" sorting. It work
 - **New mail.** The sorter watches the inbox with IMAP IDLE and moves mail from known senders right away. Mail from unknown senders stays in the inbox.
 - **Domain rules.** When two or more senders from the same domain end up in the same folder, the sorter replaces their rules with one rule for the whole domain, so new senders from that domain are filed too. Public mail providers (Gmail, Outlook, iCloud, Ziggo, KPN and so on) and your own domain never get a domain rule; add more with `no_domain_rules`. Moving one sender's message elsewhere makes an exception for just that sender.
 - **Expiry and archive.** On the web UI's Archive page you can give any @-folder an expiry in days. Mail in that folder older than the expiry moves to `@SaneArchive` (the first folder starting with `@SaneArchive` if there's no exact match). The archive folder is never used for training, and mail you take back out of it isn't archived again.
-- **Unknown senders.** Like Sanebox, mail from senders without a rule is sorted by a strictness setting (Rules page, or `unknown_senders` in the config). *Strict* (the default, like Sanebox) keeps only people you've written to in the inbox: everyone else goes to `@SaneLater`, newsletters included (they only reach `@SaneNews` through a rule). *Bulk only* moves just newsletters and other bulk mail to `@SaneLater`. *Off* leaves unknown senders in the inbox. Contacts are learned from your Sent folder. Moving a message back to the inbox keeps that sender there.
+- **Unknown senders.** Like Sanebox, mail from senders without a rule is sorted by a strictness setting (Rules page, or `unknown_senders` in the config). *Strict* (the default, like Sanebox) keeps only people you've written to in the inbox: everyone else goes to `@SaneLater`, except mail that is clearly a newsletter (`@SaneNews`) or a receipt or invoice (`@SaneBulk`). *Bulk only* moves just newsletters and other bulk mail to `@SaneLater`. *Off* leaves unknown senders in the inbox. Contacts are learned from your Sent folder. Moving a message back to the inbox keeps that sender there.
 - **@SaneCC and automatic replies.** With an `@SaneCC` folder, mail where you are only on CC (not in To) goes there. Out-of-office and other automatic replies go to `@SaneLater`. Both can be switched off on the Settings page.
 - **Snooze.** Move a message into `@SaneTomorrow` (back tomorrow morning), `@SaneNextWeek` (back next Monday morning) or a folder of your own like `@SaneSnooze3h`, `@SaneSnooze2d` or `@SaneSnooze1w`. When the time comes it returns to the inbox, marked unread. The Snoozed page lists what's waiting.
 - **No replies.** Mail you sent that hasn't been answered after a few days (3 by default) is listed on the No replies page, and copied into `@SaneNoReplies` if that folder exists. The copy disappears when a reply arrives. Replies are matched by the `In-Reply-To` and `References` headers, looking back 4 weeks.
@@ -33,8 +33,9 @@ State (rules, folder positions, recently filed messages) is kept in a SQLite fil
 2. Sender and domain rules, also for people you've written to.
 3. Automatic replies to `@SaneLater`; mail where you're only on CC to `@SaneCC`.
 4. People you've written to stay in the inbox.
-5. The AI model, for everyone else (when it's switched on and sure enough).
-6. The unknown-sender setting: in strict mode, everything left goes to `@SaneLater`.
+5. For everyone else: mail that is clearly a receipt or invoice goes to `@SaneBulk`, and mail that is clearly a newsletter goes to `@SaneNews` (when those folders exist; Settings can switch this off).
+6. The AI model (when it's switched on and sure enough).
+7. The unknown-sender setting: in strict mode, everything left goes to `@SaneLater`.
 
 ## Running on a Raspberry Pi
 

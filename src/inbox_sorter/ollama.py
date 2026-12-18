@@ -21,6 +21,7 @@ DEFAULT_DESCRIPTIONS = {
     "@SaneNews": "newsletters, marketing, promotions and mailing lists",
     "@SaneCC": "mail where I was only copied",
     "@SaneReceipts": "receipts, invoices and order confirmations",
+    "@SaneBulk": "receipts, invoices, order and payment confirmations",
     "@SaneSocial": "social network notifications",
 }
 
