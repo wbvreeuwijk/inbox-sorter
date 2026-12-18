@@ -349,7 +349,12 @@ def create_app(config: Config, store: Store) -> Flask:
         errors = []
         for s in app_settings.SETTINGS:
             try:
-                store.set_setting(account, s.key, app_settings.parse(s.key, request.form.get(s.key)))
+                if s.kind == "bool":
+                    # A checkbox sends a hidden "0" followed by "1" when ticked.
+                    raw = "1" if "1" in request.form.getlist(s.key) else "0"
+                else:
+                    raw = request.form.get(s.key)
+                store.set_setting(account, s.key, app_settings.parse(s.key, raw))
             except ValueError as exc:
                 errors.append(str(exc))
         for e in errors:

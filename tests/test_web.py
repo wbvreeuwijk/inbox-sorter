@@ -214,3 +214,21 @@ def test_ai_settings(setup):
     assert store.ai_sample_counts("me") == {}
     store.log_event("me", "ai", "x@y.com", "@SaneLater", "AI 91% sure")
     assert b"Filed by AI" in client.get("/activity?account=me").data
+
+
+def test_checkboxes_save_like_a_browser_sends_them(setup):
+    from werkzeug.datastructures import MultiDict
+    from inbox_sorter import settings
+    client, store = setup
+    fields = [("account", "me")]
+    for s in settings.SETTINGS:
+        if s.kind == "bool":
+            fields.append((s.key, "0"))  # the hidden field comes first
+            if s.key in ("ollama", "digest_enabled"):
+                fields.append((s.key, "1"))  # ticked
+        else:
+            fields.append((s.key, str(s.default)))
+    client.post("/settings", headers=POST, data=MultiDict(fields))
+    assert settings.get(store, "me", "ollama") is True
+    assert settings.get(store, "me", "digest_enabled") is True
+    assert settings.get(store, "me", "cc_folder") is False
