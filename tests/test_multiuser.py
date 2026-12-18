@@ -3,11 +3,11 @@ import time
 
 import pytest
 
-from inbox_sorter import accounts as accounts_mod, cli, secretbox
+from inbox_sorter import cli, secretbox
 from inbox_sorter.accounts import Registry
 from inbox_sorter.config import AccountConfig, Config, WebConfig
 from inbox_sorter.db import Store
-from inbox_sorter.web import create_app, hash_password
+from inbox_sorter.web import create_app
 
 ORIGIN = {"Origin": "http://localhost"}
 
