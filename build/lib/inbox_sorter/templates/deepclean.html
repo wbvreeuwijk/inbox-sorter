@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Deep Clean · inbox-sorter{% endblock %}
+{% block content %}
+<h1>Deep Clean</h1>
+<div class="card">
+  <form method="post" class="inline" action="{{ url_for('deepclean_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="action" value="scan">
+    <button class="primary" {{ 'disabled' if busy }}>{{ 'Scan the inbox again' if scanned_at else 'Scan the inbox' }}</button>
+  </form>
+  <span class="muted">{% if busy %}Working on it. Reload in a minute.{% elif scanned_at %}Last scan {{ scanned_at|local }}.{% endif %}</span>
+  <p class="muted" style="margin:8px 0 0">Groups everything in your inbox by sender, biggest first, so you can clear out old mail in bulk.
+    Tick "rule" to also send that sender's future mail to the same folder.</p>
+</div>
+{% if rows %}
+<div class="card">
+  <table>
+    <tr><th>Sender</th><th>Messages</th><th>Unread</th><th>Latest</th><th>Move all to</th></tr>
+    {% for r in rows %}
+    <tr>
+      <td>{{ r.sender }} {% if r.bulk %}<span class="pill">bulk</span>{% endif %}</td>
+      <td>{{ r.count }}</td><td class="muted">{{ r.unread }}</td><td class="muted">{{ r.latest[:10] }}</td>
+      <td>
+        <form method="post" class="inline" action="{{ url_for('deepclean_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+          <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="action" value="move">
+          <input type="hidden" name="sender" value="{{ r.sender }}">
+          <select name="folder" aria-label="Folder for {{ r.sender }}">
+            {% for f in folders %}<option {{ 'selected' if (r.bulk and f.endswith('@SaneNews')) }}>{{ f }}</option>{% endfor %}
+          </select>
+          <label class="muted"><input type="checkbox" name="rule" value="1" checked> rule</label>
+          <button>Move</button>
+        </form>
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+{% endif %}
+{% if jobs %}
+<div class="card">
+  <h2>Recent actions</h2>
+  <table>
+    {% for j in jobs %}
+    <tr><td class="muted">{{ j.created_at|local }}</td><td>{{ 'Scan' if j.kind == 'deepclean_scan' else 'Move ' ~ j.payload.sender ~ ' to ' ~ j.payload.folder }}</td>
+      <td>{% if j.status == 'queued' %}<span class="pill">waiting</span>{% elif j.status == 'failed' %}<span class="pill">failed</span> {{ j.result }}{% else %}<span class="muted">{{ j.result }}</span>{% endif %}</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endif %}
+{% endblock %}

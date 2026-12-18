@@ -1,0 +1,77 @@
+{% extends "base.html" %}
+{% block title %}Rules · inbox-sorter{% endblock %}
+{% block content %}
+<h1>Rules</h1>
+
+<div class="card">
+  <h2>Unknown senders</h2>
+  <form method="post" class="inline" action="{{ url_for('unknown_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="account" value="{{ account }}">
+    <select name="mode" aria-label="Unknown senders">
+      {% for key, label in unknown_labels.items() %}<option value="{{ key }}" {{ 'selected' if key == unknown_mode }}>{{ label }}</option>{% endfor %}
+    </select>
+    <button class="primary">Save</button>
+  </form>
+  <p class="muted" style="margin:8px 0 0">Applies to senders without a rule. Clear newsletters go to @SaneNews and clear receipts or invoices to @SaneBulk. Other bulk mail goes to @SaneLater, and in strict mode other strangers do too, unless the AI model places them first.
+    {{ contacts }} contacts learned from your sent mail always stay in the inbox. Moving a message back to the inbox keeps that sender there.</p>
+</div>
+
+<div class="card">
+  <h2>Add a rule</h2>
+  <form method="post" class="inline" action="{{ url_for('rules_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="account" value="{{ account }}">
+    <input type="hidden" name="action" value="add">
+    <select name="kind" aria-label="Rule type"><option value="sender">Sender</option><option value="domain">Domain</option><option value="subject">Subject contains</option></select>
+    <input name="value" placeholder="news@example.com, example.com or a word" size="32" required aria-label="Sender, domain or subject text">
+    <span class="muted">goes to</span>
+    <select name="folder" aria-label="Folder">{% for f in folders %}<option>{{ f }}</option>{% endfor %}</select>
+    <button class="primary">Add</button>
+  </form>
+  <p class="muted" style="margin:8px 0 0">A subject rule beats everything else and matches text anywhere in the subject, ignoring case. A sender rule beats a domain rule. A domain rule also covers its subdomains.
+    Only the inbox and folders starting with @ can be used.
+    {% if blackhole %}Rules pointing at {{ blackhole }} block the sender{% if trash %} and send their mail to {{ trash }}{% endif %}.{% endif %}</p>
+</div>
+
+<div class="card">
+  <form method="get" class="toolbar">
+    <input type="hidden" name="account" value="{{ account }}">
+    <input name="q" value="{{ q }}" placeholder="Search senders and domains" size="28" aria-label="Search">
+    <select name="folder" aria-label="Filter by folder"><option value="">All folders</option>
+      {% for f in folders %}<option {{ 'selected' if f == folder }}>{{ f }}</option>{% endfor %}</select>
+    <button>Filter</button>
+    <span class="muted" style="margin-left:auto">{{ rules|length }} rule{{ '' if rules|length == 1 else 's' }}</span>
+  </form>
+  <table>
+    <tr><th>Sender, domain or subject</th><th>Type</th><th>Folder</th><th>Source</th><th>Updated</th><th></th></tr>
+    {% for r in rules %}
+    <tr>
+      <td>{{ r.value }}</td>
+      <td class="muted">{{ r.kind }}</td>
+      <td>
+        <form method="post" class="inline" action="{{ url_for('rules_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+          <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="action" value="update">
+          <input type="hidden" name="kind" value="{{ r.kind }}"><input type="hidden" name="value" value="{{ r.value }}">
+          <input type="hidden" name="f" value="{{ folder or '' }}"><input type="hidden" name="q" value="{{ q }}">
+          <select name="folder" onchange="this.form.submit()" aria-label="Folder for {{ r.value }}">
+            {% for f in folders %}<option {{ 'selected' if f == r.folder }}>{{ f }}</option>{% endfor %}
+            {% if r.folder not in folders %}<option selected>{{ r.folder }}</option>{% endif %}
+          </select>
+        </form>
+      </td>
+      <td class="muted">{{ r.source }}</td>
+      <td class="muted">{{ r.updated_at[:16] }}</td>
+      <td>
+        <form method="post" class="inline" action="{{ url_for('rules_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+          <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="action" value="delete">
+          <input type="hidden" name="kind" value="{{ r.kind }}"><input type="hidden" name="value" value="{{ r.value }}">
+          <input type="hidden" name="f" value="{{ folder or '' }}"><input type="hidden" name="q" value="{{ q }}">
+          <button class="link" title="Delete rule">Delete</button>
+        </form>
+      </td>
+    </tr>
+    {% else %}
+    <tr><td colspan="6" class="muted">No rules match.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}

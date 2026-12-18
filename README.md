@@ -2,6 +2,8 @@
 
 A small self-hosted replacement for Sanebox's "train by moving" sorting. It works with any IMAP account and runs in a Docker container, for example on a Raspberry Pi.
 
+> inbox-sorter is an independent open-source project. It is not affiliated with, endorsed by or sponsored by SaneBox, Inc. "SaneBox" is a trademark of its owner and is only mentioned to describe compatibility with existing SaneBox folders.
+
 ## How it works
 
 - **Training folders.** Only folders whose name starts with `@` (such as `@SaneLater` and `@SaneNews`) are used. The sorter finds them on the server by itself, including new ones you create later. When you move a message into one of them, the sorter remembers the sender and files their future mail there. Other folders are never learned from or filed into. `@SaneLater` is the fallback for mail nothing else could classify: it never creates rules or teaches the AI, and moving a message into it removes that sender's rule.
@@ -78,3 +80,9 @@ Rules in the config file are re-applied on every start, so change those in the c
 python -m venv .venv && .venv/bin/pip install -e '.[dev]'
 .venv/bin/pytest
 ```
+
+## License
+
+Copyright (C) 2026 the inbox-sorter authors.
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See [LICENSE](LICENSE) for the full text.

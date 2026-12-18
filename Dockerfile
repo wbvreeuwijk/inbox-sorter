@@ -1,5 +1,7 @@
 # Multi-arch base image: builds natively on a Raspberry Pi (arm64 / armv7) and on x86.
 FROM python:3.12-slim
+LABEL org.opencontainers.image.licenses="GPL-3.0-or-later" \
+      org.opencontainers.image.description="Self-hosted IMAP mail sorter with train-by-moving folders. Not affiliated with SaneBox, Inc."
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

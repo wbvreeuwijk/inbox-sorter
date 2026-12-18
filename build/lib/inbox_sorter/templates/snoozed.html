@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}Snoozed · inbox-sorter{% endblock %}
+{% block content %}
+<h1>Snoozed</h1>
+<div class="card">
+  <p class="muted" style="margin-top:0">Move a message to @SaneTomorrow, @SaneNextWeek or a folder like @SaneSnooze3h and it comes back to your inbox, marked unread, at the time below.
+    Moving it out of the snooze folder yourself cancels the snooze.</p>
+  <table>
+    <tr><th>Back in the inbox</th><th>From</th><th>Subject</th><th>Folder</th></tr>
+    {% for i in items %}
+    <tr><td>{{ i.due_at|local }}</td><td>{{ i.sender }}</td><td>{{ i.subject }}</td><td class="muted">{{ i.folder }}</td></tr>
+    {% else %}
+    <tr><td colspan="4" class="muted">Nothing is snoozed.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}

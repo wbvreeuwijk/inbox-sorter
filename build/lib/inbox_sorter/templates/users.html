@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Users · inbox-sorter{% endblock %}
+{% block content %}
+<h1>Users</h1>
+<div class="card">
+  <p class="muted" style="margin-top:0">Everyone logs in with their own username and only sees their own mail accounts, rules and statistics.</p>
+  <table>
+    <tr><th>User</th><th>Mail accounts</th><th></th></tr>
+    {% for r in rows %}
+    <tr>
+      <td><strong>{{ r.username }}</strong> {% if r.is_admin %}<span class="pill">admin</span>{% endif %}</td>
+      <td class="muted">{{ r.accounts|join(', ') or 'none yet' }}</td>
+      <td>{% if not r.builtin %}
+        <form method="post" class="inline" action="{{ url_for('users_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+          <input type="hidden" name="action" value="delete"><input type="hidden" name="username" value="{{ r.username }}">
+          <label class="muted"><input type="checkbox" name="confirm" value="1"> also their accounts</label>
+          <button>Delete</button>
+        </form>{% else %}<span class="muted">from config.yaml</span>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+<div class="card">
+  <h2>Add a user</h2>
+  <form method="post" class="inline" action="{{ url_for('users_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="action" value="add">
+    <input name="username" placeholder="username" required aria-label="Username" autocomplete="off">
+    <input name="password" type="password" placeholder="starting password" required aria-label="Starting password" autocomplete="new-password">
+    <label class="muted"><input type="checkbox" name="admin" value="1"> admin</label>
+    <button class="primary">Add</button>
+  </form>
+  <p class="muted" style="margin:8px 0 0">Give them the starting password; they can change it under Password after logging in.</p>
+</div>
+{% endblock %}

@@ -1,0 +1,73 @@
+{% extends "base.html" %}
+{% block title %}Statistics · inbox-sorter{% endblock %}
+{% block content %}
+<div class="toolbar">
+  <h1 style="margin:0">Statistics</h1>
+  <span class="segmented" style="margin-left:auto">
+    {% for p in periods %}<a href="{{ url_for('dashboard', account=account, days=p) }}" class="{{ 'active' if p == days }}">{{ p }} days</a>{% endfor %}
+  </span>
+</div>
+
+<div class="tiles">
+  <div class="card tile"><div class="label">Messages filed</div><div class="value">{{ filed }}</div><div class="sub">last {{ days }} days</div></div>
+  <div class="card tile"><div class="label">Moved back by you</div><div class="value">{{ moved_back }}</div>
+    <div class="sub">{% if accuracy is not none %}{{ '%.1f' % (accuracy * 100) }}% filed correctly{% else %}nothing filed yet{% endif %}</div></div>
+  <div class="card tile"><div class="label">Rules learned</div><div class="value">{{ learned }}</div><div class="sub">last {{ days }} days</div></div>
+  <div class="card tile"><div class="label">Unknown senders sorted</div><div class="value">{{ auto_sorted }}</div><div class="sub">last {{ days }} days</div></div>
+  <div class="card tile"><div class="label">Filed by AI</div><div class="value">{{ ai_sorted }}</div><div class="sub">{% if ai_guesses %}{{ ai_guesses }} guesses logged{% else %}last {{ days }} days{% endif %}</div></div>
+  <div class="card tile"><div class="label">Archived</div><div class="value">{{ archived }}</div><div class="sub">last {{ days }} days</div></div>
+  <div class="card tile"><div class="label">Unsubscribe attempts</div><div class="value">{{ unsubscribed }}</div><div class="sub">last {{ days }} days</div></div>
+  <div class="card tile"><div class="label">Rules in total</div><div class="value">{{ rule_total }}</div><div class="sub">across {{ rule_counts|length }} folders</div></div>
+</div>
+
+<div class="card">
+  <h2>Messages filed per day (including archived)</h2>
+  <div class="chart" role="img" aria-label="Messages filed per day, last {{ days }} days">
+    <div class="gridline" style="bottom:50%"><span>{{ (series_max / 2)|round(1) }}</span></div>
+    <div class="gridline" style="top:8px"><span>{{ series_max }}</span></div>
+    {% for s in series %}
+    <div class="slot"><div class="bar" style="height: {{ (100 * s.n / series_max)|round(1) }}%"></div>
+      <div class="tip">{{ s.label }}: <strong>{{ s.n }}</strong> filed</div></div>
+    {% endfor %}
+  </div>
+  <div class="axis"><span>{{ series[0].label }}</span><span>{{ series[-1].label }}</span></div>
+  <details><summary>Show as table</summary>
+    <table><tr><th>Day</th><th class="num">Filed</th></tr>
+      {% for s in series|reverse %}<tr><td>{{ s.day }}</td><td class="num">{{ s.n }}</td></tr>{% endfor %}
+    </table>
+  </details>
+</div>
+
+<div class="row">
+  <div class="card">
+    <h2>Filed by folder</h2>
+    {% if folders %}
+    <table>
+      {% for f, n in folders %}
+      <tr><td>{{ f }}</td><td class="hbar-cell"><div class="hbar" style="width: {{ (100 * n / folders_max)|round(1) }}%"></div></td><td class="num">{{ n }}</td></tr>
+      {% endfor %}
+    </table>
+    {% else %}<p class="muted">Nothing filed in this period yet.</p>{% endif %}
+  </div>
+  <div class="card">
+    <h2>Rules per folder</h2>
+    {% if rule_counts %}
+    <table>
+      {% for f, n in rule_counts.items() %}
+      <tr><td><a href="{{ url_for('rules', account=account, folder=f) }}">{{ f }}</a></td><td class="num">{{ n }}</td></tr>
+      {% endfor %}
+    </table>
+    {% else %}<p class="muted">No rules yet.</p>{% endif %}
+  </div>
+</div>
+
+<div class="card">
+  <h2>Busiest senders filed</h2>
+  {% if top_senders %}
+  <table>
+    <tr><th>Sender</th><th>Folder</th><th class="num">Messages</th></tr>
+    {% for t in top_senders %}<tr><td>{{ t.sender }}</td><td>{{ t.folder }}</td><td class="num">{{ t.n }}</td></tr>{% endfor %}
+  </table>
+  {% else %}<p class="muted">Nothing filed in this period yet.</p>{% endif %}
+</div>
+{% endblock %}

@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}No replies · inbox-sorter{% endblock %}
+{% block content %}
+<h1>No replies</h1>
+<div class="card">
+  <p class="muted" style="margin-top:0">Mail you sent between {{ days }} and {{ window }} days ago that nobody has answered yet.
+    With a <code>@SaneNoReplies</code> folder, a copy also shows up there and disappears once a reply arrives.</p>
+  <table>
+    <tr><th>Sent</th><th>To</th><th>Subject</th></tr>
+    {% for i in items %}
+    <tr><td>{{ i.sent_at|local }}</td><td>{{ i.recipients }}</td><td>{{ i.subject }}</td></tr>
+    {% else %}
+    <tr><td colspan="3" class="muted">Everything you sent got a reply, or nothing is old enough yet.</td></tr>
+    {% endfor %}
+  </table>
+</div>
+{% endblock %}
