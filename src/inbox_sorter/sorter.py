@@ -264,10 +264,17 @@ class Sorter:
             return acct.trash_folder
         return rule_folder
 
+    @property
+    def later(self) -> str | None:
+        """The fallback folder: mail that nothing else could classify. Never learned from."""
+        return self._leaf_folder(LATER_NAME)
+
     def _learn(self, msg: Message, folder: str, source: str, overwrite: bool = True) -> bool:
         sender = msg.sender
         if not sender or "@" not in sender:
             return False
+        if folder == self.later:
+            return self._unlearn(sender, folder, source, bootstrap=not overwrite)
         existing = self.store.get_rule(self.name, "sender", sender)
         if existing and not overwrite:
             return False
@@ -285,6 +292,34 @@ class Sorter:
         if folder != self.account.inbox:
             changed = self._promote_domain(sender.rsplit("@", 1)[1], folder, source) or changed
         return changed
+
+    def _unlearn(self, sender: str, later: str, source: str, bootstrap: bool) -> bool:
+        """Moving mail into the fallback folder means "no rule": drop the sender's rule."""
+        if bootstrap:
+            return False
+        changed = self.store.delete_rule(self.name, "sender", sender)
+        domain_folder = self._domain_folder(sender)
+        if domain_folder and domain_folder != later:
+            # A domain rule would still file it elsewhere; only an exception can stop that.
+            changed = self.store.set_rule(self.name, "sender", sender, later, source) or changed
+        if changed:
+            log.info("[%s] Moved to %s: %s no longer has a rule of its own", self.name, later, sender)
+            self.store.log_event(self.name, db.LEARNED, sender, later, f"{source}, rule removed")
+        return changed
+
+    def forget_learned_later_rules(self) -> None:
+        """Once: remove rules that earlier versions learned from the fallback folder."""
+        later = self.later
+        if not later or self.store.get_setting(self.name, "later_rules_cleaned"):
+            return
+        removed = 0
+        for rule in self.store.list_rules(self.name, later):
+            if rule.source in ("bootstrap", "trained") or rule.source.startswith(("bootstrap,", "trained,")):
+                removed += self.store.delete_rule(self.name, rule.kind, rule.value)
+        self.store.delete_ai_samples(self.name, later)
+        self.store.set_setting(self.name, "later_rules_cleaned", utc_iso(self.clock()))
+        if removed:
+            log.info("[%s] Removed %d learned rule(s) for %s: it is the fallback folder now", self.name, removed, later)
 
     def _promote_domain(self, domain: str, folder: str, source: str) -> bool:
         """Replace two or more sender rules for one domain and folder with a domain rule."""
@@ -547,7 +582,7 @@ class Sorter:
 
     def ai_classes(self) -> list[str]:
         """Folders the model may learn and pick: the inbox and the ordinary @-folders."""
-        return [self.account.inbox] + [f for f in self.folders if f != self.blackhole]
+        return [self.account.inbox] + [f for f in self.folders if f not in (self.blackhole, self.later)]
 
     def _ai_applies(self, msg: Message) -> bool:
         if self.ai_mode() == "off" or not msg.sender or msg.sender in self.own_addresses:
@@ -858,6 +893,7 @@ class Sorter:
     def run_cycle(self) -> CycleReport:
         report = CycleReport()
         self.refresh_folders()
+        self.forget_learned_later_rules()
         self.scan_sent()
         self.scan_training_folders(report)
         self.seed_ai()

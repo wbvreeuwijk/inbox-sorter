@@ -103,7 +103,8 @@ class FakeMailbox:
         pass
 
 
-LATER = "@SaneLater"
+LATER = "@SaneBills"  # an ordinary training folder
+FALLBACK = "@SaneLater"  # where unclassified mail goes; never learned from
 NEWS = "@SaneNews"
 
 
@@ -124,7 +125,7 @@ EARLY = dt.datetime(2026, 12, 17, 5, 0, tzinfo=dt.timezone.utc)  # before the Di
 def make(store, mailbox=None, dry_run=False, rules=(), unsubscriber=None, trash=TRASH, unknown="off",
          clock=lambda: EARLY, grace=0):
     store.set_setting("test", "blackhole_grace_days", str(grace))
-    mailbox = mailbox or FakeMailbox(["INBOX", LATER, NEWS, BLACKHOLE, TRASH])
+    mailbox = mailbox or FakeMailbox(["INBOX", LATER, NEWS, FALLBACK, BLACKHOLE, TRASH])
     account = AccountConfig(
         name="test", host="imap.test", username="me@home.nl", password="p",
         bootstrap_limit=100, rules=list(rules),
@@ -518,7 +519,7 @@ def test_contacts_are_learned_from_sent_mail(store):
 
 
 def test_strict_mode_files_strangers_and_bulk_mail(store):
-    sorter, mb = make(store, FakeMailbox(["INBOX", "Sent", LATER, NEWS, BLACKHOLE]), unknown="strict")
+    sorter, mb = make(store, FakeMailbox(["INBOX", "Sent", FALLBACK, NEWS, BLACKHOLE]), unknown="strict")
     deliver_full(mb, "Sent", "me@home.nl", recipients=("friend@home.org",))
     sorter.run_cycle()
     mb.deliver("INBOX", "friend@home.org")
@@ -528,7 +529,7 @@ def test_strict_mode_files_strangers_and_bulk_mail(store):
     mb.deliver("INBOX", "me@home.nl")  # mail from yourself stays
     report = sorter.run_cycle()
     assert mb.find("INBOX", "friend@home.org") and mb.find("INBOX", "me@home.nl")
-    assert mb.find(LATER, "stranger@corp.com")
+    assert mb.find(FALLBACK, "stranger@corp.com")
     assert mb.find(NEWS, "news@paper.com") and mb.find(NEWS, "alerts@service.com")
     assert report.total_moved == 3
     assert store.action_totals("test", 7)["auto"] == 3
@@ -537,22 +538,22 @@ def test_strict_mode_files_strangers_and_bulk_mail(store):
 
 
 def test_bulk_mode_only_moves_bulk_mail(store):
-    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, BLACKHOLE]), unknown="bulk")
+    sorter, mb = make(store, FakeMailbox(["INBOX", FALLBACK, BLACKHOLE]), unknown="bulk")
     sorter.run_cycle()
     mb.deliver("INBOX", "stranger@corp.com")
     deliver_full(mb, "INBOX", "news@paper.com", list_id="<paper.list>")
     sorter.run_cycle()
     assert mb.find("INBOX", "stranger@corp.com")
-    assert mb.find(LATER, "news@paper.com")  # no @SaneNews folder, so @SaneLater
+    assert mb.find(FALLBACK, "news@paper.com")  # no @SaneNews folder, so @SaneLater
 
 
 def test_moving_an_auto_sorted_message_back_trains_the_inbox(store):
-    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, BLACKHOLE]), unknown="strict")
+    sorter, mb = make(store, FakeMailbox(["INBOX", FALLBACK, BLACKHOLE]), unknown="strict")
     sorter.run_cycle()
     mb.deliver("INBOX", "recruiter@corp.com")
     sorter.run_cycle()
-    (msg,) = mb.find(LATER, "recruiter@corp.com")
-    mb.user_move(LATER, msg.uid, "INBOX")
+    (msg,) = mb.find(FALLBACK, "recruiter@corp.com")
+    mb.user_move(FALLBACK, msg.uid, "INBOX")
     sorter.run_cycle()
     mb.deliver("INBOX", "recruiter@corp.com")
     sorter.run_cycle()
@@ -579,7 +580,7 @@ CC = "@SaneCC"
 
 
 def test_cc_and_auto_replies(store):
-    sorter, mb = make(store, FakeMailbox(["INBOX", LATER, CC, BLACKHOLE]))
+    sorter, mb = make(store, FakeMailbox(["INBOX", FALLBACK, CC, BLACKHOLE]))
     sorter.run_cycle()
     assert CC not in sorter.folders  # not a training folder
     deliver_full(mb, "INBOX", "team@work.com", to=("boss@work.com",), cc=("me@home.nl",))
@@ -589,7 +590,7 @@ def test_cc_and_auto_replies(store):
     sorter.run_cycle()
     assert mb.find(CC, "team@work.com")
     assert mb.find("INBOX", "direct@work.com")
-    assert mb.find(LATER, "away@work.com") and mb.find(LATER, "ooo@corp.com")
+    assert mb.find(FALLBACK, "away@work.com") and mb.find(FALLBACK, "ooo@corp.com")
     assert store.action_totals("test", 7) == {"cc": 1, "autoreply": 2}
     # Moving a CC'd message into @SaneCC by hand doesn't create a rule.
     assert store.get_rule("test", "sender", "team@work.com") is None
@@ -742,3 +743,33 @@ def test_deep_clean_jobs(store):
     assert store.get_rule("test", "sender", "noisy@ads.com").folder == LATER
     assert [r["sender"] for r in store.deepclean("test")] == ["friend@home.org"]
     assert store.recent_jobs("test")[0]["status"] == "done"
+
+
+def test_fallback_folder_is_never_learned_from(store):
+    store.set_rule("test", "sender", "old@shop.com", FALLBACK, "trained")
+    store.set_rule("test", "sender", "manual@shop.com", FALLBACK, "manual")
+    mb = FakeMailbox(["INBOX", LATER, NEWS, FALLBACK, BLACKHOLE, TRASH])
+    mb.deliver(FALLBACK, "seeded@shop.com")  # existing mail there seeds no rule
+    sorter, mb = make(store, mb)
+    sorter.run_cycle()
+    assert store.get_rule("test", "sender", "seeded@shop.com") is None
+    assert store.get_rule("test", "sender", "old@shop.com") is None  # learned earlier: removed once
+    assert store.get_rule("test", "sender", "manual@shop.com").folder == FALLBACK  # your own rules stay
+    # Moving mail into the fallback folder removes the sender's rule instead of making one.
+    store.set_rule("test", "sender", "promo@shop.com", NEWS, "trained")
+    uid = mb.deliver("INBOX", "promo@shop.com")
+    sorter.run_cycle()
+    (msg,) = mb.find(NEWS, "promo@shop.com")
+    mb.user_move(NEWS, msg.uid, FALLBACK)
+    mb.deliver(FALLBACK, "new@corp.com")
+    sorter.run_cycle()
+    assert store.get_rule("test", "sender", "promo@shop.com") is None
+    assert store.get_rule("test", "sender", "new@corp.com") is None
+    # Under a domain rule, an exception is the only way to keep it out of that folder.
+    store.set_rule("test", "domain", "deals.com", NEWS, "trained")
+    mb.deliver("INBOX", "a@deals.com")
+    sorter.run_cycle()
+    (msg,) = mb.find(NEWS, "a@deals.com")
+    mb.user_move(NEWS, msg.uid, FALLBACK)
+    sorter.run_cycle()
+    assert store.get_rule("test", "sender", "a@deals.com").folder == FALLBACK

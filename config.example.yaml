@@ -51,7 +51,8 @@ accounts:
     # Every such folder on the server is found automatically, including new
     # ones you create later. Moving a message into one teaches the sorter to
     # file that sender there; moving it back to the inbox undoes it. Other
-    # folders are never learned from or filed into.
+    # folders are never learned from or filed into. @SaneLater is the
+    # fallback for unclassified mail and is never learned from.
     # To use only some of the @-folders, list them here:
     # training_folders:
     #   - "@SaneLater"

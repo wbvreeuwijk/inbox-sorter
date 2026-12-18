@@ -4,7 +4,7 @@ A small self-hosted replacement for Sanebox's "train by moving" sorting. It work
 
 ## How it works
 
-- **Training folders.** Only folders whose name starts with `@` (such as `@SaneLater` and `@SaneNews`) are used. The sorter finds them on the server by itself, including new ones you create later. When you move a message into one of them, the sorter remembers the sender and files their future mail there. Other folders are never learned from or filed into.
+- **Training folders.** Only folders whose name starts with `@` (such as `@SaneLater` and `@SaneNews`) are used. The sorter finds them on the server by itself, including new ones you create later. When you move a message into one of them, the sorter remembers the sender and files their future mail there. Other folders are never learned from or filed into. `@SaneLater` is the fallback for mail nothing else could classify: it never creates rules or teaches the AI, and moving a message into it removes that sender's rule.
 - **Retraining.** Moving a filed message back to the inbox, or into another training folder, updates the rule.
 - **New mail.** The sorter watches the inbox with IMAP IDLE and moves mail from known senders right away. Mail from unknown senders stays in the inbox.
 - **Domain rules.** When two or more senders from the same domain end up in the same folder, the sorter replaces their rules with one rule for the whole domain, so new senders from that domain are filed too. Public mail providers (Gmail, Outlook, iCloud, Ziggo, KPN and so on) and your own domain never get a domain rule; add more with `no_domain_rules`. Moving one sender's message elsewhere makes an exception for just that sender.

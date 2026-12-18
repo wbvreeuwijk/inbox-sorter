@@ -6,7 +6,7 @@ from inbox_sorter import classifier, db
 from inbox_sorter.classifier import Model, Prediction, body_text, features
 from inbox_sorter.db import Store
 
-from test_sorter import BLACKHOLE, LATER, NEWS, FakeMailbox, make
+from test_sorter import BLACKHOLE, FALLBACK, LATER, NEWS, FakeMailbox, make
 
 NEWSY = [
     "Weekly newsletter: top deals and offers, unsubscribe any time, view in browser",
@@ -67,7 +67,8 @@ def test_model_predicts_and_needs_enough_examples():
 
 
 def setup_ai(store, mode="on", llm=None):
-    mb = FakeMailbox(["INBOX", LATER, NEWS, BLACKHOLE, "Trash"])
+    mb = FakeMailbox(["INBOX", LATER, NEWS, FALLBACK, BLACKHOLE, "Trash"])
+    mb.deliver(FALLBACK, "whatever@x.com")  # the fallback folder is never an example
     for folder, texts in ((NEWS, NEWSY), (LATER, LATERY), ("INBOX", PERSONAL)):
         for i in range(8):
             uid = mb.deliver(folder, f"seed{i}@{folder.strip('@').lower()}.com")
@@ -89,7 +90,7 @@ def deliver_text(mb, sender, text, subject="hello"):
     return msg.message_id
 
 
-def test_seeding_reads_every_folder_but_not_the_black_hole(store):
+def test_seeding_reads_every_folder_but_not_the_black_hole_or_fallback(store):
     sorter, mb = setup_ai(store)
     counts = store.ai_sample_counts("test")
     assert counts == {"INBOX": 8, LATER: 8, NEWS: 8}
@@ -113,7 +114,7 @@ def test_suggest_mode_only_logs(store):
     sorter, mb = setup_ai(store, mode="suggest")
     deliver_text(mb, "promo@newshop.com", "Exclusive deals and discount codes, unsubscribe here", "Big sale")
     sorter.run_cycle()
-    assert mb.find(LATER, "promo@newshop.com")  # strict mode decided, not the model
+    assert mb.find(FALLBACK, "promo@newshop.com")  # strict mode decided, not the model
     guess = next(e for e in store.recent_events("test") if e["action"] == db.AI_GUESS)
     assert guess["folder"] == NEWS
 

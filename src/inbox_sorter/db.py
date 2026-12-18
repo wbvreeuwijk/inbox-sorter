@@ -769,6 +769,10 @@ class Store:
             ).fetchall()
         return {r["folder"]: r["n"] for r in rows}
 
+    def delete_ai_samples(self, account: str, folder: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM ai_samples WHERE account=? AND folder=?", (account, folder))
+
     def clear_ai_samples(self, account: str) -> None:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM ai_samples WHERE account=?", (account,))
