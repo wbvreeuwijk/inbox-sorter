@@ -1,21 +1,18 @@
 # Running inbox-sorter on a Raspberry Pi
 
-Every push to `main` runs the tests and then builds a Docker image for the Pi (64-bit and 32-bit Raspberry Pi OS) and for x86. The image is published privately at `ghcr.io/wbvreeuwijk/inbox-sorter`. The Pi pulls that image, so it never has to build anything itself.
+Every push to `main` runs the tests and then builds a Docker image for the Pi (64-bit and 32-bit Raspberry Pi OS) and for x86. The image is published publicly at `ghcr.io/wbvreeuwijk/inbox-sorter`, so pulling it needs no login. The Pi pulls that image, so it never has to build anything itself.
 
 ## What you need
 
 - A Raspberry Pi 3, 4 or 5 running Raspberry Pi OS (64-bit recommended), with SSH access.
 - Your IMAP server name and an **app password** for your mail account. Most providers (iCloud, Fastmail, Gmail, Outlook) require an app password for IMAP when two-factor sign-in is on.
-- A GitHub token so the Pi can pull the private image. Create a classic token at <https://github.com/settings/tokens/new> with the **`read:packages`** scope (add **`repo`** if you want to download the installer with it, as below). You only need it during install.
 
 ## Install
 
 On the Pi:
 
 ```sh
-# Download the installer (the repo is private, so the token is needed here too)
-curl -fsSL -H "Authorization: token <YOUR_TOKEN>" \
-  https://raw.githubusercontent.com/wbvreeuwijk/inbox-sorter/main/deploy/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/wbvreeuwijk/inbox-sorter/main/deploy/install.sh -o install.sh
 
 bash install.sh
 ```
@@ -25,7 +22,7 @@ Or copy `deploy/install.sh` to the Pi any other way (for example `scp`) and run 
 The installer:
 
 1. Installs Docker with Docker's official script if it isn't there yet (it asks first).
-2. Logs in to the GitHub container registry with your token.
+2. Checks that it can pull the image (it only asks for a GitHub token if the image turns out to be private).
 3. Asks for your IMAP server, username and password and a web UI password, and writes them to `/opt/inbox-sorter`. Passwords go in `/opt/inbox-sorter/.env`, which only you can read.
 4. Pulls the image, checks that it can log in to your mail and lists your folders (the `@` folders are marked "used"), then starts the service in **dry-run mode**.
 
@@ -114,6 +111,6 @@ If your compose file predates this feature, re-run the installer or copy the `ol
 ## Troubleshooting
 
 - **"Could not log in to the mail server"**: check the server name, port (993 for SSL) and app password in `data/config.yaml` and `.env`, then run the installer again.
-- **"denied" when pulling the image**: the token is missing the `read:packages` scope, or has expired. Run `docker login ghcr.io -u wbvreeuwijk` with a new token.
+- **"denied" when pulling the image**: if you logged in to ghcr.io earlier with a token that has since expired, Docker keeps sending it. Run `docker logout ghcr.io` and pull again.
 - **Web UI password doesn't work**: the log shows which password the web UI uses and how long it is (`docker compose logs | grep "Web UI login"`), and each failed login says whether the username or the password was wrong. To set a new password without editing files, run `docker compose exec -it inbox-sorter inbox-sorter set-password`. It takes effect right away and overrides `.env`. `set-password --clear` goes back to the `.env` password.
 - **Web UI not reachable**: check that the container is running (`docker compose ps`) and that port 8000 is free on the Pi.

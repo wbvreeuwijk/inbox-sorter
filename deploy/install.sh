@@ -56,13 +56,13 @@ case "$(uname -m)" in
 esac
 
 # --- 2. Registry login --------------------------------------------------
-bold "2. Logging in to the GitHub container registry"
+bold "2. Checking access to the image"
 if [[ "${SKIP_LOGIN:-}" == "1" ]]; then
   info "Skipped (SKIP_LOGIN=1)"
 elif $DOCKER pull -q "$IMAGE" >/dev/null 2>&1; then
-  info "Already logged in"
+  info "The image is available (it's public, no login needed)"
 else
-  info "The image is private. Use a GitHub token (classic) with the read:packages scope."
+  info "Couldn't pull the image without logging in. If it's private, use a GitHub token (classic) with the read:packages scope."
   ask GHCR_USER "GitHub username" "wbvreeuwijk"
   ask GHCR_TOKEN "GitHub token" "" secret
   printf '%s' "$GHCR_TOKEN" | $DOCKER login ghcr.io -u "$GHCR_USER" --password-stdin >/dev/null \
