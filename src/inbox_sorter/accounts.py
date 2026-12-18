@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 
 from . import secretbox
-from .config import AccountConfig, Config, ConfigError, SmtpConfig
+from .config import AccountConfig, AsspConfig, Config, ConfigError, SmtpConfig
 from .db import Store
 
 log = logging.getLogger(__name__)
@@ -59,17 +59,23 @@ def account_to_data(acct: AccountConfig, preset: str = "other") -> dict:
     }
     if acct.smtp:
         data["smtp"] = {"host": acct.smtp.host, "port": acct.smtp.port, "ssl": acct.smtp.ssl,
-                        "starttls": acct.smtp.starttls}
+                        "starttls": acct.smtp.starttls, "auth": acct.smtp.auth,
+                        "username": acct.smtp.username}
+    if acct.assp:
+        data["assp"] = dataclasses.asdict(acct.assp)
     return data
 
 
-def data_to_account(name: str, data: dict, password: str) -> AccountConfig:
+def data_to_account(name: str, data: dict, password: str, smtp_password: str | None = None) -> AccountConfig:
     smtp = None
     if data.get("smtp") and data["smtp"].get("host"):
         s = data["smtp"]
-        smtp = SmtpConfig(host=s["host"], username=data["username"], password=password,
+        smtp = SmtpConfig(host=s["host"], username=s.get("username") or data["username"],
+                          password=smtp_password or password,
                           port=int(s.get("port", 465)), ssl=bool(s.get("ssl", True)),
-                          starttls=bool(s.get("starttls", False)))
+                          starttls=bool(s.get("starttls", False)), auth=bool(s.get("auth", True)))
+    assp = AsspConfig(**{k: v for k, v in data["assp"].items() if k in AsspConfig.__dataclass_fields__}) \
+        if data.get("assp") else None
     return AccountConfig(
         name=name, host=data["host"], username=data["username"], password=password,
         port=int(data.get("port", 993)), ssl=bool(data.get("ssl", True)), starttls=bool(data.get("starttls", False)),
@@ -77,6 +83,7 @@ def data_to_account(name: str, data: dict, password: str) -> AccountConfig:
         blackhole_folder=data.get("blackhole_folder", "@SaneBlackHole") or None, smtp=smtp,
         unknown_senders=data.get("unknown_senders", "strict"),
         addresses=[a.lower() for a in data.get("addresses") or []],
+        assp=assp,
     )
 
 
@@ -101,10 +108,12 @@ class Registry:
                 continue  # the config file wins
             try:
                 password = secretbox.decrypt(self.key, row["password"])
+                enc = (row["data"].get("smtp") or {}).get("password_enc")
+                smtp_password = secretbox.decrypt(self.key, enc) if enc else None
             except secretbox.SecretError:
                 log.error("Can't decrypt the password of account %r: was data/secret.key replaced?", row["name"])
                 continue
-            out.append((data_to_account(row["name"], row["data"], password), row["owner"]))
+            out.append((data_to_account(row["name"], row["data"], password, smtp_password), row["owner"]))
         return out
 
     def all(self) -> list[AccountConfig]:
@@ -138,8 +147,10 @@ class Registry:
     def save(self, owner: str, acct: AccountConfig, preset: str) -> None:
         if self.from_config(acct.name):
             raise ConfigError(f"{acct.name} is set up in config.yaml; change it there")
-        self.store.save_account(acct.name, owner.lower(), account_to_data(acct, preset),
-                                secretbox.encrypt(self.key, acct.password))
+        data = account_to_data(acct, preset)
+        if acct.smtp and acct.smtp.password and acct.smtp.password != acct.password:
+            data["smtp"]["password_enc"] = secretbox.encrypt(self.key, acct.smtp.password)
+        self.store.save_account(acct.name, owner.lower(), data, secretbox.encrypt(self.key, acct.password))
 
     def delete(self, name: str) -> None:
         if self.from_config(name):

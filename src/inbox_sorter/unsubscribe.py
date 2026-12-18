@@ -70,6 +70,21 @@ def one_click_post(url: str) -> Result:
         return Result("one-click", url, FAILED, f"{type(exc).__name__}: {exc}")
 
 
+def smtp_send(smtp: SmtpConfig, msg: EmailMessage) -> None:
+    """Send one message; raises on any failure."""
+    context = ssl.create_default_context()
+    if smtp.ssl:
+        server = smtplib.SMTP_SSL(smtp.host, smtp.port, context=context, timeout=HTTP_TIMEOUT)
+    else:
+        server = smtplib.SMTP(smtp.host, smtp.port, timeout=HTTP_TIMEOUT)
+        if smtp.starttls:
+            server.starttls(context=context)
+    with server:
+        if smtp.auth and smtp.username and smtp.password:
+            server.login(smtp.username, smtp.password)
+        server.send_message(msg)
+
+
 def send_mailto(target: str, smtp: SmtpConfig, from_addr: str) -> Result:
     parts = urlsplit(target)
     to_addr = unquote(parts.path)
@@ -80,16 +95,7 @@ def send_mailto(target: str, smtp: SmtpConfig, from_addr: str) -> Result:
     msg["Subject"] = query.get("subject", "unsubscribe")
     msg.set_content(query.get("body", "unsubscribe"))
     try:
-        context = ssl.create_default_context()
-        if smtp.ssl:
-            server = smtplib.SMTP_SSL(smtp.host, smtp.port, context=context, timeout=HTTP_TIMEOUT)
-        else:
-            server = smtplib.SMTP(smtp.host, smtp.port, timeout=HTTP_TIMEOUT)
-            if smtp.starttls:
-                server.starttls(context=context)
-        with server:
-            server.login(smtp.username, smtp.password)
-            server.send_message(msg)
+        smtp_send(smtp, msg)
         return Result("mailto", to_addr, OK, "sent")
     except Exception as exc:
         return Result("mailto", to_addr, FAILED, f"{type(exc).__name__}: {exc}")

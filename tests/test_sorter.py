@@ -85,6 +85,15 @@ class FakeMailbox:
     def fetch_text(self, folder, uids):
         return {u: self.bodies.get(self.folders[folder][u].message_id, "") for u in uids if u in self.folders[folder]}
 
+    def fetch_raw(self, folder, uids):
+        out = {}
+        for u in uids:
+            m = self.folders[folder].get(u)
+            if m:
+                out[u] = (f"From: {m.sender}\r\nSubject: {m.subject}\r\nMessage-ID: {m.message_id}\r\n\r\n"
+                          f"{self.bodies.get(m.message_id, 'body')}\r\n").encode()
+        return out
+
     def mark_unseen(self, folder, uids):
         for uid in uids:
             self.folders[folder][uid] = dataclasses.replace(self.folders[folder][uid], seen=False)

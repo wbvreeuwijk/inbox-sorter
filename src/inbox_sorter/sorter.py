@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from . import classifier, db
+from . import assp as assp_mod, classifier, db
 from .config import AccountConfig
 from .db import Store
 from . import settings
@@ -118,6 +118,7 @@ class Sorter:
         web_url: str = "",
         clock: Callable[[], dt.datetime] = settings.now_local,
         llm=None,
+        mailer: Callable | None = None,
     ):
         self.account = account
         self.mailbox = mailbox
@@ -127,6 +128,9 @@ class Sorter:
         self.web_url = web_url
         self.clock = clock
         self.llm = llm  # an ollama.Ollama, or None
+        self.mailer = mailer  # sends an EmailMessage; defaults to the account's SMTP server
+        self.spam_folder: str | None = None
+        self.ham_folder: str | None = None
         self._ai_model: classifier.Model | None = None
         self._ai_size = -1
         self.name = account.name
@@ -157,7 +161,7 @@ class Sorter:
         )
         # Special folders (archive, snooze, @SaneCC, @SaneNoReplies) are never
         # used for training; the sorter fills them itself.
-        cc = noreplies = None
+        cc = noreplies = spam = ham = None
         snooze: dict[str, str] = {}
         found = []
         for n, d in listed:
@@ -170,11 +174,19 @@ class Sorter:
                 noreplies = n
             elif is_snooze_folder(leaf):
                 snooze[n] = leaf
+            elif self.account.assp and leaf in (self.account.assp.spam_folder, self.account.assp.ham_folder):
+                if leaf == self.account.assp.spam_folder:
+                    spam = n
+                else:
+                    ham = n
             else:
                 found.append((n, d))
         if snooze != self.snooze_folders and snooze:
             log.info("[%s] Snooze folders: %s", self.name, ", ".join(snooze))
         self.cc_folder, self.noreplies, self.snooze_folders = cc, noreplies, snooze
+        if self.account.assp and (spam, ham) != (self.spam_folder, self.ham_folder):
+            log.info("[%s] ASSP reports: spam from %s, not-spam from %s", self.name, spam or "(missing)", ham or "(missing)")
+        self.spam_folder, self.ham_folder = spam, ham
         special = ",".join(sorted(leaf for leaf in [*snooze.values(), cc and CC_NAME, noreplies and NOREPLIES_NAME] if leaf))
         if self.store.get_setting(self.name, "special_folders") != special:
             self.store.set_setting(self.name, "special_folders", special)
@@ -509,7 +521,12 @@ class Sorter:
         if messages and (self.ai_mode() != "off" or self.setting("content_categories")):
             texts = self.mailbox.fetch_text(inbox, [m.uid for m in messages])
         to_move: dict[str, list[tuple[Message, str, str]]] = defaultdict(list)
+        replies = [m for m in messages if self._is_assp_reply(m)]
+        if replies:
+            self._handle_assp_replies(inbox, replies)
         for msg in messages:
+            if msg in replies:
+                continue
             filed_to = self.store.get_filed_folder(self.name, msg.message_id) if msg.message_id else None
             if filed_to == inbox:
                 # Put here by us (back from snooze, or the Digest): leave it alone.
@@ -685,6 +702,116 @@ class Sorter:
             self.store.set_setting(self.name, key, utc_iso(self.clock()))
             log.info("[%s] AI model: read %d examples from %s", self.name, len(messages), folder)
             return
+
+    # --- ASSP spam reports -------------------------------------------------
+
+    ASSP_RETRY_SECONDS = 600
+    ASSP_MAX_ATTEMPTS = 20
+
+    def _send(self, message) -> None:
+        if self.mailer:
+            self.mailer(message)
+            return
+        if not self.account.smtp:
+            raise RuntimeError("no SMTP server set for this account")
+        from .unsubscribe import smtp_send
+        smtp_send(self.account.smtp, message)
+
+    def report_to_assp(self, report: CycleReport) -> None:
+        """Report what you moved into the spam folders, then clean up."""
+        cfg = self.account.assp
+        if not cfg:
+            return
+        for kind, folder in ((assp_mod.SPAM, self.spam_folder), (assp_mod.HAM, self.ham_folder)):
+            if not folder:
+                continue
+            messages = self.mailbox.fetch_after(folder, 0)
+            if not messages:
+                continue
+            now = dt.datetime.now(dt.timezone.utc).timestamp()
+            todo = []
+            for msg in messages:
+                key = msg.message_id or f"<uid-{msg.uid}@{folder}>"
+                prev = self.store.assp_report(self.name, key, kind)
+                if prev and prev["status"] == "sent":
+                    todo.append((msg, key, True))  # reported earlier, cleanup didn't happen yet
+                elif prev and (prev["attempts"] >= self.ASSP_MAX_ATTEMPTS
+                               or now - int(prev["ts"] or 0) < self.ASSP_RETRY_SECONDS * min(prev["attempts"], 6)):
+                    continue
+                else:
+                    todo.append((msg, key, False))
+            if not todo:
+                continue
+            if self.dry_run:
+                for msg, _, _ in todo:
+                    log.info("[%s] Would report %s to ASSP as %s", self.name, msg.sender, kind)
+                continue
+            raw = self.mailbox.fetch_raw(folder, [m.uid for m, _, done in todo if not done])
+            reported = []
+            for msg, key, done in todo:
+                if not done:
+                    to_addr = cfg.spam_address if kind == assp_mod.SPAM else cfg.ham_address
+                    if msg.uid not in raw:
+                        continue
+                    try:
+                        message, report_id = assp_mod.build_report(raw[msg.uid], self.own_address or self.account.username,
+                                                                   to_addr, kind)
+                        self._send(message)
+                    except Exception as exc:
+                        detail = f"{type(exc).__name__}: {exc}"
+                        self.store.record_assp_report(self.name, key, kind, False, detail)
+                        self.store.log_event(self.name, db.ASSP_FAILED, msg.sender, folder, detail[:200])
+                        log.warning("[%s] Could not report %s to ASSP: %s", self.name, msg.sender, detail)
+                        continue
+                    self.store.record_assp_report(self.name, key, kind, True, f"sent to {to_addr}", report_id)
+                    self.store.log_event(self.name, db.ASSP_SPAM if kind == assp_mod.SPAM else db.ASSP_HAM,
+                                         msg.sender, folder, f"{msg.subject[:80]}")
+                    log.info("[%s] Reported %s to ASSP as %s: %s", self.name, msg.sender, kind, msg.subject[:60])
+                reported.append(msg)
+            if not reported:
+                continue
+            if kind == assp_mod.SPAM:
+                self.mailbox.delete(folder, [m.uid for m in reported])
+            else:
+                self._file_not_spam(folder, reported, report)
+
+    def _file_not_spam(self, folder: str, messages: list[Message], report: CycleReport) -> None:
+        """Not spam after all: file it the way new inbox mail would be."""
+        inbox = self.account.inbox
+        texts = self.mailbox.fetch_text(folder, [m.uid for m in messages])
+        by_dest: dict[str, list[Message]] = defaultdict(list)
+        for msg in messages:
+            dest, reason, _ = self.decide(msg, texts.get(msg.uid, ""))
+            if not dest or not (self.allowed_target(dest) or dest == inbox):
+                dest = inbox
+            by_dest[self.destination(dest)].append(msg)
+        for dest, batch in by_dest.items():
+            self.mailbox.move(folder, [m.uid for m in batch], dest)
+            for msg in batch:
+                if msg.message_id:
+                    self.store.record_filed(self.name, msg.message_id, msg.sender, dest)
+                log.info("[%s] Not spam, filed %s -> %s", self.name, msg.sender, dest)
+            report.moved[dest] += len(batch)
+
+    def _is_assp_reply(self, msg: Message) -> bool:
+        cfg = self.account.assp
+        if not cfg or not msg.sender:
+            return False
+        if cfg.reply_from and msg.sender == cfg.reply_from:
+            return True
+        domains = {a.rsplit("@", 1)[-1].lower() for a in (cfg.spam_address, cfg.ham_address)}
+        if msg.sender.rsplit("@", 1)[-1] in domains:
+            return True
+        return self.store.is_assp_report_id(self.name, [msg.in_reply_to, *message_ids(msg.references)])
+
+    def _handle_assp_replies(self, inbox: str, replies: list[Message]) -> None:
+        texts = self.mailbox.fetch_text(inbox, [m.uid for m in replies])
+        for msg in replies:
+            text = " ".join(texts.get(msg.uid, "").split())
+            log.info("[%s] ASSP replied: %s | %s", self.name, msg.subject[:80], text[:200])
+            self.store.log_event(self.name, db.ASSP_REPLY, msg.sender, inbox, f"{msg.subject[:80]}: {text[:300]}")
+        if self.account.assp.remove_replies and not self.dry_run:
+            self.mailbox.delete(inbox, [m.uid for m in replies])
 
     # --- unknown senders -------------------------------------------------
 
@@ -925,6 +1052,7 @@ class Sorter:
         self.scan_sent()
         self.scan_training_folders(report)
         self.seed_ai()
+        self.report_to_assp(report)
         self.scan_snooze_folders()
         self.wake_snoozed(report)
         self.sort_inbox(report)

@@ -50,9 +50,36 @@
         <option value="ssl" {{ 'selected' if sec == 'ssl' }}>SSL/TLS (port 993)</option>
         <option value="starttls" {{ 'selected' if sec == 'starttls' }}>STARTTLS (port 143)</option>
         <option value="none" {{ 'selected' if sec == 'none' }}>None (only on your own network)</option></select></label>
-      <label>SMTP server <span class="muted">(for unsubscribe emails and nothing else)</span><input name="smtp_host" id="smtp_host" value="{{ val('smtp_host', smtp.get('host', '')) }}"></label>
-      <label>SMTP port<input name="smtp_port" id="smtp_port" type="number" value="{{ val('smtp_port', smtp.get('port', 465)) }}"></label>
       <label>Other addresses of yours <span class="muted">(aliases, separated by spaces)</span><input name="addresses" value="{{ val('addresses', (a.addresses|join(' ')) if a else '') }}"></label>
+    </details>
+    <details {{ 'open' if (form.get('smtp_host') or form.get('assp')) }}>
+      <summary>Sending mail (SMTP)</summary>
+      <p class="muted" style="margin:0">Used for unsubscribe emails and ASSP reports only.</p>
+      <label>SMTP server<input name="smtp_host" id="smtp_host" value="{{ val('smtp_host', smtp.get('host', '')) }}"></label>
+      <label>SMTP port<input name="smtp_port" id="smtp_port" type="number" value="{{ val('smtp_port', smtp.get('port', 465)) }}"></label>
+      {% set ssec = form.get('smtp_security', 'ssl' if smtp.get('ssl', true) else ('starttls' if smtp.get('starttls') else 'none')) %}
+      <label>Security<select name="smtp_security">
+        <option value="ssl" {{ 'selected' if ssec == 'ssl' }}>SSL/TLS (port 465)</option>
+        <option value="starttls" {{ 'selected' if ssec == 'starttls' }}>STARTTLS (port 587 or 25)</option>
+        <option value="none" {{ 'selected' if ssec == 'none' }}>None (only on your own network)</option></select></label>
+      <input type="hidden" name="smtp_auth" value="0">
+      <label class="check"><input type="checkbox" name="smtp_auth" value="1" {{ 'checked' if (form and form.get('smtp_auth') == '1') or (not form and smtp.get('auth', true)) }}> Log in to the SMTP server</label>
+      <label>SMTP username <span class="muted">(empty: the email address above)</span><input name="smtp_username" value="{{ val('smtp_username', smtp.get('username', '') if smtp.get('username') != (a.username if a else '') else '') }}"></label>
+      <label>SMTP password <span class="muted">(empty: {{ 'keep the current one' if smtp.get('password_enc') else 'the IMAP password' }})</span><input name="smtp_password" type="password" autocomplete="new-password"></label>
+    </details>
+    {% set assp = d.get('assp') or {} %}
+    {% set assp_on = form.get('assp', '1' if assp else '') %}
+    <details {{ 'open' if assp_on == '1' }}>
+      <summary>ASSP spam reports</summary>
+      <label class="check"><input type="checkbox" name="assp" value="1" {{ 'checked' if assp_on == '1' }}> Report mail I move to the spam folders to ASSP</label>
+      <p class="muted" style="margin:0">Mail moved into the spam folder is sent to ASSP as spam and then deleted. Mail moved into the not-spam folder is reported as not spam and then filed by your rules. ASSP's replies are logged on the Activity page.</p>
+      <label>Spam report address<input name="assp_spam" value="{{ val('assp_spam', assp.get('spam_address', 'assp-spam@assp.local')) }}"></label>
+      <label>Not-spam report address<input name="assp_ham" value="{{ val('assp_ham', assp.get('ham_address', 'assp-notspam@assp.local')) }}"></label>
+      <label>Spam folder<input name="assp_spam_folder" value="{{ val('assp_spam_folder', assp.get('spam_folder', '@Spam')) }}"></label>
+      <label>Not-spam folder<input name="assp_ham_folder" value="{{ val('assp_ham_folder', assp.get('ham_folder', '@NotSpam')) }}"></label>
+      <label>ASSP replies come from <span class="muted">(optional; otherwise any sender at the report addresses' domain, or a reply to a report)</span><input name="assp_reply_from" value="{{ val('assp_reply_from', assp.get('reply_from', '')) }}"></label>
+      {% set rr = form.get('assp_remove_replies', '1' if assp.get('remove_replies', true) else '') %}
+      <label class="check"><input type="checkbox" name="assp_remove_replies" value="1" {{ 'checked' if rr == '1' }}> Remove ASSP's replies from the inbox after reading them</label>
     </details>
     <label>Unknown senders<select name="unknown_senders">
       {% set um = form.get('unknown_senders', a.unknown_senders if a else 'strict') %}

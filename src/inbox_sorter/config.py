@@ -29,6 +29,20 @@ class SmtpConfig:
     port: int = 465
     ssl: bool = True
     starttls: bool = False
+    auth: bool = True  # log in before sending; off for servers that relay for your network
+
+
+@dataclass
+class AsspConfig:
+    """Teach an ASSP spam filter from what you move into the spam folders."""
+    spam_address: str = "assp-spam@assp.local"
+    ham_address: str = "assp-notspam@assp.local"
+    spam_folder: str = "@Spam"
+    ham_folder: str = "@NotSpam"
+    # Replies from ASSP to a report are recognised by this sender (empty: any
+    # sender at the report addresses' domain, or a reply to one of our reports).
+    reply_from: str = ""
+    remove_replies: bool = True
 
 
 @dataclass
@@ -80,6 +94,8 @@ class AccountConfig:
     contacts_bootstrap_limit: int = 5000
     # Other addresses that are yours (aliases), for @SaneCC and contacts.
     addresses: list[str] = field(default_factory=list)
+    # Report spam and not-spam to ASSP (needs smtp).
+    assp: AsspConfig | None = None
 
 
 
@@ -182,6 +198,23 @@ def _parse_smtp(raw: dict | None, account: dict, password: str) -> SmtpConfig | 
         starttls=bool(raw.get("starttls", False)),
         username=raw.get("username", account["username"]),
         password=_resolve_password(raw, account["name"], required=False) or password,
+        auth=bool(raw.get("auth", True)),
+    )
+
+
+def _parse_assp(raw) -> AsspConfig | None:
+    if not raw:
+        return None
+    if raw is True:
+        return AsspConfig()
+    base = AsspConfig()
+    return AsspConfig(
+        spam_address=str(raw.get("spam_address", base.spam_address)),
+        ham_address=str(raw.get("ham_address", base.ham_address)),
+        spam_folder=str(raw.get("spam_folder", base.spam_folder)),
+        ham_folder=str(raw.get("ham_folder", base.ham_folder)),
+        reply_from=str(raw.get("reply_from", "")).lower(),
+        remove_replies=bool(raw.get("remove_replies", True)),
     )
 
 
@@ -237,6 +270,7 @@ def load_config(path: str | Path) -> Config:
                 sent_folder=item.get("sent_folder") or None,
                 contacts_bootstrap_limit=int(item.get("contacts_bootstrap_limit", 5000)),
                 addresses=[a.lower().strip() for a in item.get("addresses") or []],
+                assp=_parse_assp(item.get("assp")),
             )
         )
     # Accounts can also be added in the web UI, so the config may list none.

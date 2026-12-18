@@ -84,6 +84,18 @@ accounts:
     # no_domain_rules:
     #   - mycompany.com
 
+    # Optional: report spam to an ASSP spam filter (needs smtp above, sent
+    # through ASSP). Move mail to @Spam to report it as spam (then it's
+    # deleted), or to @NotSpam to report it as not spam (then it's filed by
+    # your rules). Set `smtp: {..., auth: false}` if ASSP relays for the Pi.
+    # assp:
+    #   spam_address: assp-spam@assp.local
+    #   ham_address: assp-notspam@assp.local
+    #   spam_folder: "@Spam"
+    #   ham_folder: "@NotSpam"
+    #   reply_from: ""          # ASSP's reply sender, if not at assp.local
+    #   remove_replies: true
+
     # Mail from senders without a rule: strict (like Sanebox), bulk or off.
     # Also adjustable in the web UI. Contacts come from your Sent folder.
     unknown_senders: strict

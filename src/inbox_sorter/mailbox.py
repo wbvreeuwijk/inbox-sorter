@@ -111,6 +111,9 @@ class Mailbox(Protocol):
     def fetch_text(self, folder: str, uids: list[int]) -> dict[int, str]:
         """Return the readable body text of messages, without marking them read."""
 
+    def fetch_raw(self, folder: str, uids: list[int]) -> dict[int, bytes]:
+        """Return whole messages as bytes, without marking them read."""
+
     def move(self, folder: str, uids: list[int], dest: str) -> None:
         """Move messages from one folder to another."""
 
@@ -252,6 +255,19 @@ class ImapMailbox:
                 if raw:
                     texts[uid] = body_text(raw)
         return texts
+
+    def fetch_raw(self, folder: str, uids: list[int]) -> dict[int, bytes]:
+        if not uids:
+            return {}
+        self._select(folder, readonly=True)
+        out: dict[int, bytes] = {}
+        for start in range(0, len(uids), TEXT_BATCH):
+            data = self.client.fetch(uids[start : start + TEXT_BATCH], [b"BODY.PEEK[]"])
+            for uid, item in data.items():
+                raw = next((v for k, v in item.items() if k.startswith(b"BODY[")), None)
+                if raw:
+                    out[uid] = raw
+        return out
 
     def copy(self, folder: str, uids: list[int], dest: str) -> None:
         if uids:

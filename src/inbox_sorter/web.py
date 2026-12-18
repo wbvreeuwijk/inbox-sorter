@@ -18,7 +18,7 @@ from flask import (
 
 from . import db, settings as app_settings
 from .accounts import PRESET_BY_KEY, PRESETS, NAME_RE, Registry, data_to_account, test_connection
-from .config import AccountConfig, Config, ConfigError, UNKNOWN_MODES
+from .config import AccountConfig, AsspConfig, Config, ConfigError, UNKNOWN_MODES
 from .db import Store
 from .sorter import ARCHIVE_NAME, CC_NAME, NEXTWEEK_NAME, NOREPLIES_NAME, NO_REPLY_WINDOW_DAYS, TOMORROW_NAME, utc_iso
 
@@ -497,15 +497,40 @@ def create_app(config: Config, store: Store) -> Flask:
             return None, preset.key, f"There is already an account called {name}."
         security = f.get("security", "ssl")
         smtp_host = (f.get("smtp_host") or preset.smtp_host).strip()
+        smtp_security = f.get("smtp_security") or ("ssl" if smtp_port == 465 else "starttls" if smtp_port == 587 else "none")
+        auth_values = f.getlist("smtp_auth")
+        old_smtp = existing.smtp if existing else None
+        smtp_password = (f.get("smtp_password") or "").strip() or (
+            old_smtp.password if old_smtp and old_smtp.password != existing.password else "")
         data = {
             "host": host, "port": port, "ssl": security == "ssl", "starttls": security == "starttls",
             "username": email, "trash_folder": "auto" if f.get("trash") == "1" else None,
             "unknown_senders": f.get("unknown_senders") if f.get("unknown_senders") in UNKNOWN_MODES else "strict",
             "addresses": [a.strip().lower() for a in (f.get("addresses") or "").replace(",", " ").split() if "@" in a],
-            "smtp": {"host": smtp_host, "port": smtp_port, "ssl": smtp_port == 465, "starttls": smtp_port == 587}
+            "smtp": {"host": smtp_host, "port": smtp_port, "ssl": smtp_security == "ssl",
+                     "starttls": smtp_security == "starttls", "auth": "1" in auth_values or not auth_values,
+                     "username": (f.get("smtp_username") or "").strip() or email}
             if smtp_host else None,
         }
-        return data_to_account(name, data, password), preset.key, ""
+        if f.get("assp") == "1":
+            if not smtp_host:
+                return None, preset.key, "Reporting to ASSP needs an SMTP server."
+            base = AsspConfig()
+            data["assp"] = {
+                "spam_address": (f.get("assp_spam") or base.spam_address).strip(),
+                "ham_address": (f.get("assp_ham") or base.ham_address).strip(),
+                "spam_folder": (f.get("assp_spam_folder") or base.spam_folder).strip(),
+                "ham_folder": (f.get("assp_ham_folder") or base.ham_folder).strip(),
+                "reply_from": (f.get("assp_reply_from") or "").strip().lower(),
+                "remove_replies": f.get("assp_remove_replies") == "1",
+            }
+            for key in ("spam_address", "ham_address"):
+                if "@" not in data["assp"][key]:
+                    return None, preset.key, "The ASSP report addresses must be email addresses."
+            for key in ("spam_folder", "ham_folder"):
+                if not data["assp"][key].startswith("@"):
+                    return None, preset.key, "The spam folders must start with @, like @Spam and @NotSpam."
+        return data_to_account(name, data, password, smtp_password or None), preset.key, ""
 
     def accounts_view(form: dict | None = None, edit: str | None = None, new: bool = False):
         names = my_accounts()
@@ -524,6 +549,11 @@ def create_app(config: Config, store: Store) -> Flask:
             new=new or not names, form=form or {},
         )
 
+    def _form_dict() -> dict:
+        form = request.form.to_dict()
+        form["smtp_auth"] = "1" if "1" in request.form.getlist("smtp_auth") else "0"
+        return form
+
     @app.get("/accounts")
     def accounts():
         return accounts_view(edit=request.args.get("edit"), new=request.args.get("new") == "1")
@@ -540,11 +570,11 @@ def create_app(config: Config, store: Store) -> Flask:
             account, preset, error = _form_account(existing)
             if error:
                 flash(error, "error")
-                return accounts_view(request.form.to_dict(), existing_name or None, not existing_name)
+                return accounts_view(_form_dict(), existing_name or None, not existing_name)
             if action == "test":
                 ok, message = test_connection(account)
                 flash(message + ("" if not ok else " Nothing is saved yet: choose Save to start sorting."), "ok" if ok else "error")
-                return accounts_view(request.form.to_dict(), existing_name or None, not existing_name)
+                return accounts_view(_form_dict(), existing_name or None, not existing_name)
             owner = (current_user() or admin_name) if not existing else registry.owners().get(existing.name, admin_name)
             try:
                 registry.save(owner, account, preset)

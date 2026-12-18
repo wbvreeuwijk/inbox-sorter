@@ -144,6 +144,18 @@ CREATE TABLE IF NOT EXISTS users (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS assp_reports (
+    account    TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    kind       TEXT NOT NULL,      -- spam or ham
+    status     TEXT NOT NULL,      -- sent or failed
+    attempts   INTEGER NOT NULL DEFAULT 0,
+    detail     TEXT NOT NULL DEFAULT '',
+    report_id  TEXT NOT NULL DEFAULT '',  -- Message-ID of the report we sent
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (account, message_id, kind)
+);
+
 CREATE TABLE IF NOT EXISTS deepclean (
     account TEXT NOT NULL,
     sender  TEXT NOT NULL,
@@ -189,6 +201,10 @@ SNOOZE_RETURNED = "snoozed"  # came back from a snooze folder
 AUTO_SORTED = "auto"       # an unknown sender filed by the strictness setting
 AI_SORTED = "ai"           # filed by the local model
 AI_GUESS = "ai_guess"      # what the model would have done (suggest mode)
+ASSP_SPAM = "assp_spam"    # reported to ASSP as spam
+ASSP_HAM = "assp_ham"      # reported to ASSP as not spam
+ASSP_REPLY = "assp_reply"  # a reply from ASSP to a report
+ASSP_FAILED = "assp_failed"
 ARCHIVED = "archived"      # expired out of an @-folder into the archive folder
 
 
@@ -844,3 +860,36 @@ class Store:
     def delete_user(self, username: str) -> None:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM users WHERE username=?", (username.lower(),))
+
+    # --- ASSP reports ----------------------------------------------------------
+
+    def assp_report(self, account: str, message_id: str, kind: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT *, strftime('%s', updated_at) AS ts FROM assp_reports WHERE account=? AND message_id=? AND kind=?",
+                (account, message_id, kind),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def record_assp_report(self, account: str, message_id: str, kind: str, ok: bool, detail: str, report_id: str = "") -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO assp_reports (account, message_id, kind, status, attempts, detail, report_id)
+                   VALUES (?, ?, ?, ?, 1, ?, ?)
+                   ON CONFLICT (account, message_id, kind) DO UPDATE SET status=excluded.status,
+                   attempts=attempts + 1, detail=excluded.detail,
+                   report_id=CASE WHEN excluded.report_id != '' THEN excluded.report_id ELSE report_id END,
+                   updated_at=datetime('now')""",
+                (account, message_id, kind, "sent" if ok else "failed", detail, report_id),
+            )
+
+    def is_assp_report_id(self, account: str, ids) -> bool:
+        ids = [i for i in ids if i]
+        if not ids:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                f"SELECT 1 FROM assp_reports WHERE account=? AND report_id IN ({','.join('?' * len(ids))}) LIMIT 1",
+                (account, *ids),
+            ).fetchone()
+        return row is not None
