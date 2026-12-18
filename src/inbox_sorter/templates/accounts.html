@@ -77,7 +77,7 @@
       <label>Not-spam report address<input name="assp_ham" value="{{ val('assp_ham', assp.get('ham_address', 'assp-notspam@assp.local')) }}"></label>
       <label>Spam folder<input name="assp_spam_folder" value="{{ val('assp_spam_folder', assp.get('spam_folder', '@Spam')) }}"></label>
       <label>Not-spam folder<input name="assp_ham_folder" value="{{ val('assp_ham_folder', assp.get('ham_folder', '@NotSpam')) }}"></label>
-      <label>ASSP replies come from <span class="muted">(optional; otherwise any sender at the report addresses' domain, or a reply to a report)</span><input name="assp_reply_from" value="{{ val('assp_reply_from', assp.get('reply_from', '')) }}"></label>
+      <label>ASSP replies come from <span class="muted">(an address, or just the name before the @; empty means spammaster)</span><input name="assp_reply_from" placeholder="spammaster" value="{{ val('assp_reply_from', assp.get('reply_from', '')) }}"></label>
       {% set rr = form.get('assp_remove_replies', '1' if assp.get('remove_replies', true) else '') %}
       <label class="check"><input type="checkbox" name="assp_remove_replies" value="1" {{ 'checked' if rr == '1' }}> Remove ASSP's replies from the inbox after reading them</label>
     </details>

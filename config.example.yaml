@@ -93,7 +93,7 @@ accounts:
     #   ham_address: assp-notspam@assp.local
     #   spam_folder: "@Spam"
     #   ham_folder: "@NotSpam"
-    #   reply_from: ""          # ASSP's reply sender, if not at assp.local
+    #   reply_from: spammaster  # ASSP's reply sender: an address, or the name before the @
     #   remove_replies: true
 
     # Mail from senders without a rule: strict (like Sanebox), bulk or off.

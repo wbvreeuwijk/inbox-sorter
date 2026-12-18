@@ -7,6 +7,7 @@ from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 
 SPAM, HAM = "spam", "ham"
+DEFAULT_REPLY_FROM = "spammaster"  # ASSP's EmailFrom account
 
 
 def build_report(raw: bytes, from_addr: str, to_addr: str, kind: str) -> tuple[EmailMessage, str]:

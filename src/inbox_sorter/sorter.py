@@ -797,7 +797,10 @@ class Sorter:
         cfg = self.account.assp
         if not cfg or not msg.sender:
             return False
-        if cfg.reply_from and msg.sender == cfg.reply_from:
+        # ASSP answers from its EmailFrom address, "spammaster" at your domain by default.
+        # A full address must match exactly; a bare name matches that account at any domain.
+        expected = (cfg.reply_from or assp_mod.DEFAULT_REPLY_FROM).lower()
+        if msg.sender == expected or ("@" not in expected and msg.sender.split("@", 1)[0] == expected):
             return True
         domains = {a.rsplit("@", 1)[-1].lower() for a in (cfg.spam_address, cfg.ham_address)}
         if msg.sender.rsplit("@", 1)[-1] in domains:

@@ -150,3 +150,23 @@ def test_account_form_saves_smtp_and_assp(tmp_path):
     page = client.post("/accounts", headers=o, data=form, follow_redirects=True)
     assert b"must start with @" in page.data
     assert b"ASSP spam reports" in client.get("/accounts?edit=me@home.nl").data
+
+
+def test_spammaster_replies_are_recognised_by_default(store):
+    sorter, mb, mailer = make(store)
+    mb.deliver("INBOX", "spammaster@home.nl")
+    mb.deliver("INBOX", "stranger@corp.com")
+    sorter.run_cycle()
+    assert not mb.find("INBOX", "spammaster@home.nl") and not mb.find(FALLBACK, "spammaster@home.nl")
+    assert mb.find(FALLBACK, "stranger@corp.com")
+    # A reply that was filed away earlier and is moved back to the inbox is handled too.
+    sorter2, mb2, _ = make(Store(":memory:"), None)
+    store2 = sorter2.store
+    mb2.deliver("INBOX", "spammaster@home.nl")
+    sorter2.run_cycle()
+    (msg,) = mb2.find(FALLBACK, "spammaster@home.nl")
+    sorter2.account = dataclasses.replace(sorter2.account, assp=AsspConfig())
+    mb2.user_move(FALLBACK, msg.uid, "INBOX")
+    sorter2.run_cycle()
+    assert not mb2.find("INBOX", "spammaster@home.nl")
+    assert store2.get_rule("test", "sender", "spammaster@home.nl") is None

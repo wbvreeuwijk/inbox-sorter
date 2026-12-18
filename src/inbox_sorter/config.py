@@ -39,8 +39,9 @@ class AsspConfig:
     ham_address: str = "assp-notspam@assp.local"
     spam_folder: str = "@Spam"
     ham_folder: str = "@NotSpam"
-    # Replies from ASSP to a report are recognised by this sender (empty: any
-    # sender at the report addresses' domain, or a reply to one of our reports).
+    # Replies from ASSP are recognised by this sender: a full address, or just
+    # the name before the @ (empty means "spammaster", ASSP's default). Also
+    # any sender at the report addresses' domain, or a reply to one of our reports.
     reply_from: str = ""
     remove_replies: bool = True
 
