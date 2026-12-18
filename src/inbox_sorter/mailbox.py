@@ -132,6 +132,9 @@ class Mailbox(Protocol):
     def find_sent_folder(self) -> str | None:
         """The folder that holds sent mail, if there is one."""
 
+    def find_trash_folder(self) -> str | None:
+        """The folder the server marks as Trash, if there is one."""
+
     def wait_for_changes(self, folder: str, timeout: int) -> None:
         """Block until the folder changes or the timeout passes."""
 
@@ -345,12 +348,24 @@ class ImapMailbox:
                     return names[prefix + candidate.lower()]
         return None
 
-    def wait_for_changes(self, folder: str, timeout: int) -> None:
+    def find_trash_folder(self) -> str | None:
+        listing = self.client.list_folders()
+        for flags, _delim, name in listing:
+            if b"\\Trash" in flags:
+                return name
+        names = {name.lower(): name for _f, _d, name in listing}
+        for candidate in ("Trash", "Deleted Items", "Deleted Messages", "Prullenbak", "Verwijderde items"):
+            for prefix in ("", "inbox.", "inbox/"):
+                if prefix + candidate.lower() in names:
+                    return names[prefix + candidate.lower()]
+        return None
+
+    def wait_for_changes(self, folder: str, timeout: int) -> bool:
         if not self._has_idle:
             import time
 
             time.sleep(timeout)
-            return
+            return False
         self._select(folder, readonly=True)
         self.client.noop()  # drain pending untagged responses before IDLE
         try:
@@ -360,7 +375,7 @@ class ImapMailbox:
             # IDLE. Something changed anyway, so start over on a clean connection.
             raise Reconnect(str(exc)) from exc
         try:
-            self.client.idle_check(timeout=timeout)
+            return bool(self.client.idle_check(timeout=timeout))
         finally:
             self.client.idle_done()
 

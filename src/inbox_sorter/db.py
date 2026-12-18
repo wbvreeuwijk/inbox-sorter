@@ -128,6 +128,22 @@ CREATE TABLE IF NOT EXISTS ai_samples (
     PRIMARY KEY (account, message_id)
 );
 
+CREATE TABLE IF NOT EXISTS accounts (
+    name       TEXT PRIMARY KEY,
+    owner      TEXT NOT NULL,
+    data       TEXT NOT NULL,      -- JSON with the account settings
+    password   TEXT NOT NULL,      -- encrypted, see secretbox.py
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    username   TEXT PRIMARY KEY,   -- lower case
+    password   TEXT NOT NULL,      -- scrypt hash
+    is_admin   INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 CREATE TABLE IF NOT EXISTS deepclean (
     account TEXT NOT NULL,
     sender  TEXT NOT NULL,
@@ -777,3 +793,54 @@ class Store:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM ai_samples WHERE account=?", (account,))
             self._conn.execute("DELETE FROM settings WHERE account=? AND key LIKE 'ai_seeded:%'", (account,))
+
+    # --- accounts added in the web UI ----------------------------------------
+
+    def save_account(self, name: str, owner: str, data: dict, password: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO accounts (name, owner, data, password) VALUES (?, ?, ?, ?)
+                   ON CONFLICT (name) DO UPDATE SET owner=excluded.owner, data=excluded.data,
+                   password=excluded.password, updated_at=datetime('now')""",
+                (name, owner, json.dumps(data), password),
+            )
+
+    def stored_accounts(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM accounts ORDER BY created_at, name").fetchall()
+        return [{**dict(r), "data": json.loads(r["data"])} for r in rows]
+
+    def delete_account(self, name: str) -> None:
+        """Remove an account and everything learned for it."""
+        with self._lock, self._conn:
+            tables = [r[0] for r in self._conn.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                cols = [c[1] for c in self._conn.execute(f"PRAGMA table_info({table})")]
+                if table == "accounts":
+                    self._conn.execute("DELETE FROM accounts WHERE name=?", (name,))
+                elif "account" in cols:
+                    self._conn.execute(f"DELETE FROM {table} WHERE account=?", (name,))
+
+    # --- users ---------------------------------------------------------------
+
+    def save_user(self, username: str, password_hash: str, is_admin: bool = False) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO users (username, password, is_admin) VALUES (?, ?, ?)
+                   ON CONFLICT (username) DO UPDATE SET password=excluded.password, is_admin=excluded.is_admin""",
+                (username.lower(), password_hash, int(is_admin)),
+            )
+
+    def get_user(self, username: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM users WHERE username=?", (username.lower(),)).fetchone()
+        return dict(row) if row else None
+
+    def list_users(self) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM users ORDER BY username").fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_user(self, username: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM users WHERE username=?", (username.lower(),))

@@ -138,6 +138,8 @@ class Sorter:
         self.archive: str | None = None  # where expired mail goes
         self.sent: str | None = None
         self._sent_checked = False
+        self._trash: str | None = None
+        self._trash_checked = False
         self._warned: set[str] = set()
         self.own_address = account.username.lower() if "@" in account.username else ""
         self.own_addresses = {a for a in [self.own_address, *account.addresses] if a}
@@ -260,10 +262,24 @@ class Sorter:
 
     def destination(self, rule_folder: str) -> str:
         """Black-holed mail goes straight to the trash only without a grace period."""
-        acct = self.account
-        if rule_folder == self.blackhole and acct.trash_folder and self.setting("blackhole_grace_days") == 0:
-            return acct.trash_folder
+        if rule_folder == self.blackhole and self.trash and self.setting("blackhole_grace_days") == 0:
+            return self.trash
         return rule_folder
+
+    @property
+    def trash(self) -> str | None:
+        """Where black-holed mail ends up, if anywhere. "auto" asks the server."""
+        if self.account.trash_folder != "auto":
+            return self.account.trash_folder
+        if not self._trash_checked:
+            self._trash_checked = True
+            finder = getattr(self.mailbox, "find_trash_folder", None)
+            self._trash = finder() if finder else None
+            if self._trash:
+                log.info("[%s] Trash: %s", self.name, self._trash)
+            else:
+                self._warn_once("No Trash folder found; black-holed mail stays in the black hole")
+        return self._trash
 
     @property
     def later(self) -> str | None:
@@ -431,7 +447,7 @@ class Sorter:
                 if result.status == "ok":
                     report.unsubscribed += 1
 
-        trash = self.account.trash_folder
+        trash = self.trash
         if trash and not self.dry_run and self.setting("blackhole_grace_days") == 0:
             self.mailbox.move(folder, [m.uid for m in messages], trash)
             for msg in messages:
@@ -720,7 +736,7 @@ class Sorter:
     # --- black hole grace period ------------------------------------------
 
     def expire_blackhole(self) -> None:
-        trash, grace = self.account.trash_folder, self.setting("blackhole_grace_days")
+        trash, grace = self.trash, self.setting("blackhole_grace_days")
         if not (self.blackhole and trash and grace):
             return
         cutoff = self.clock().date() - dt.timedelta(days=grace)

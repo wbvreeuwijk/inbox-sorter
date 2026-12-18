@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import hmac
 import logging
+import re
 import secrets
 import time
 from pathlib import Path
@@ -16,7 +17,8 @@ from flask import (
 )
 
 from . import db, settings as app_settings
-from .config import Config
+from .accounts import PRESET_BY_KEY, PRESETS, NAME_RE, Registry, data_to_account, test_connection
+from .config import AccountConfig, Config, ConfigError, UNKNOWN_MODES
 from .db import Store
 from .sorter import ARCHIVE_NAME, CC_NAME, NEXTWEEK_NAME, NOREPLIES_NAME, NO_REPLY_WINDOW_DAYS, TOMORROW_NAME, utc_iso
 
@@ -106,7 +108,8 @@ def create_app(config: Config, store: Store) -> Flask:
         PERMANENT_SESSION_LIFETIME=dt.timedelta(days=30),
     )
     web = config.web
-    names = [a.name for a in config.accounts]
+    registry = Registry(config, store)
+    admin_name = web.username.lower()
 
     def password_required() -> bool:
         return bool(web.password or stored_password_hash(config.data_dir))
@@ -160,19 +163,27 @@ def create_app(config: Config, store: Store) -> Flask:
             return redirect("/")
         error = None
         if request.method == "POST":
-            user = request.form.get("username", "").strip()
+            user = request.form.get("username", "").strip().lower()
             password = request.form.get("password", "")
-            ok_user = hmac.compare_digest(user.lower().encode(), web.username.lower().encode())
-            ok_pw = password_ok(password) or password_ok(password.strip())
+            stored = store.get_user(user)
+            if stored:
+                ok_user = True
+                ok_pw = check_hash(password, stored["password"]) or check_hash(password.strip(), stored["password"])
+                is_admin = bool(stored["is_admin"])
+            else:
+                ok_user = hmac.compare_digest(user.encode(), admin_name.encode())
+                ok_pw = ok_user and (password_ok(password) or password_ok(password.strip()))
+                is_admin = True
             if ok_user and ok_pw:
                 session.clear()
                 session.permanent = True
                 session["user"] = user
-                log.info("Web UI login from %s", request.remote_addr)
+                session["admin"] = is_admin
+                log.info("Web UI login by %s from %s", user, request.remote_addr)
                 return redirect(_safe_next(request.form.get("next")))
             log.warning(
                 "Web UI login failed from %s: %s", request.remote_addr,
-                "wrong password" if ok_user else f"unknown user {user!r} (expected {web.username!r})",
+                "wrong password" if ok_user else f"unknown user {user!r}",
             )
             time.sleep(1)  # slow down password guessing
             error = "Wrong username or password."
@@ -186,15 +197,33 @@ def create_app(config: Config, store: Store) -> Flask:
         session.clear()
         return redirect(url_for("login"))
 
+    def current_user() -> str | None:
+        """The logged-in user, or None when no login is set up (everything is visible)."""
+        return session.get("user") if password_required() else None
+
+    def is_admin() -> bool:
+        return not password_required() or bool(session.get("admin"))
+
+    def my_accounts() -> list[str]:
+        return registry.names_for(current_user())
+
     def current_account() -> str:
-        name = request.values.get("account") or names[0]
+        names = my_accounts()
+        if not names:
+            abort(redirect(url_for("accounts")))
+        name = request.values.get("account") or session.get("account") or names[0]
         if name not in names:
-            abort(404)
+            name = names[0] if not request.values.get("account") else abort(404)
+        session["account"] = name
         return name
+
+    def acct(name: str) -> AccountConfig:
+        return registry.get(name)
 
     @app.context_processor
     def globals_() -> dict:
-        return {"accounts": names, "dry_run": config.dry_run}
+        return {"accounts": my_accounts(), "dry_run": config.dry_run, "is_admin": is_admin(),
+                "user": current_user()}
 
     @app.get("/healthz")
     def healthz():
@@ -248,10 +277,10 @@ def create_app(config: Config, store: Store) -> Flask:
             folder=folder,
             q=q or "",
             rules=items,
-            folders=folders or [config.account(account).inbox],
+            folders=folders or [acct(account).inbox],
             blackhole=blackhole,
-            trash=config.account(account).trash_folder,
-            unknown_mode=store.get_setting(account, "unknown_senders") or config.account(account).unknown_senders,
+            trash=acct(account).trash_folder,
+            unknown_mode=store.get_setting(account, "unknown_senders") or acct(account).unknown_senders,
             unknown_labels=UNKNOWN_LABELS,
             contacts=store.contact_count(account),
         )
@@ -291,7 +320,7 @@ def create_app(config: Config, store: Store) -> Flask:
     def archive():
         account = current_account()
         folders, blackhole = store.get_account_folders(account)
-        inbox = config.account(account).inbox
+        inbox = acct(account).inbox
         expiry = store.folder_expiry(account)
         rows = [{"folder": f, "days": expiry.get(f)} for f in folders if f != inbox]
         return render_template(
@@ -305,7 +334,7 @@ def create_app(config: Config, store: Store) -> Flask:
         folders, _ = store.get_account_folders(account)
         folder = request.form.get("folder", "")
         raw = (request.form.get("days") or "").strip()
-        if folder not in folders or folder == config.account(account).inbox:
+        if folder not in folders or folder == acct(account).inbox:
             flash(f"{folder} can't expire: only @-folders can.", "error")
         elif not raw:
             store.set_folder_expiry(account, folder, None)
@@ -391,7 +420,7 @@ def create_app(config: Config, store: Store) -> Flask:
     def deepclean():
         account = current_account()
         folders, blackhole = store.get_account_folders(account)
-        inbox = config.account(account).inbox
+        inbox = acct(account).inbox
         jobs = store.recent_jobs(account, 10)
         return render_template(
             "deepclean.html", account=account, rows=store.deepclean(account),
@@ -411,7 +440,7 @@ def create_app(config: Config, store: Store) -> Flask:
             folders, _ = store.get_account_folders(account)
             sender = (request.form.get("sender") or "").strip().lower()
             folder = request.form.get("folder", "")
-            if not sender or folder not in folders or folder == config.account(account).inbox:
+            if not sender or folder not in folders or folder == acct(account).inbox:
                 flash("Pick a sender and an @-folder.", "error")
             else:
                 rule = request.form.get("rule") == "1"
@@ -424,6 +453,190 @@ def create_app(config: Config, store: Store) -> Flask:
         else:
             abort(400)
         return redirect(url_for("deepclean", account=account))
+
+    # --- mail accounts ---------------------------------------------------
+
+    def _status_of(name: str) -> dict:
+        import json as _json
+        raw = store.get_setting(name, "status")
+        try:
+            status = _json.loads(raw) if raw else {}
+        except ValueError:
+            status = {}
+        if status.get("at"):
+            status["when"] = dt.datetime.fromtimestamp(status["at"], app_settings.local_zone()).strftime("%a %d %b %H:%M")
+        return status
+
+    def _form_account(existing: AccountConfig | None) -> tuple[AccountConfig | None, str, str]:
+        """Build an account from the form; return (account, preset, error)."""
+        f = request.form
+        preset = PRESET_BY_KEY.get(f.get("preset", "other"), PRESET_BY_KEY["other"])
+        email = (f.get("username") or "").strip()
+        name = existing.name if existing else ((f.get("name") or "").strip() or email.lower())
+        password = f.get("password") or ""
+        if preset.app_password:
+            password = password.replace(" ", "")
+        password = password.strip() or (existing.password if existing else "")
+        host = (f.get("host") or preset.host).strip()
+        try:
+            port = int(f.get("port") or preset.port)
+            smtp_port = int(f.get("smtp_port") or preset.smtp_port or 465)
+        except ValueError:
+            return None, preset.key, "Ports must be numbers."
+        if not NAME_RE.match(name):
+            return None, preset.key, "Use letters, digits, @ . _ + - for the account name."
+        if not email or not host:
+            return None, preset.key, "Fill in the email address and the IMAP server."
+        if not password:
+            return None, preset.key, "Fill in the password."
+        if not existing and name in [a.name for a in registry.all()]:
+            return None, preset.key, f"There is already an account called {name}."
+        security = f.get("security", "ssl")
+        smtp_host = (f.get("smtp_host") or preset.smtp_host).strip()
+        data = {
+            "host": host, "port": port, "ssl": security == "ssl", "starttls": security == "starttls",
+            "username": email, "trash_folder": "auto" if f.get("trash") == "1" else None,
+            "unknown_senders": f.get("unknown_senders") if f.get("unknown_senders") in UNKNOWN_MODES else "strict",
+            "addresses": [a.strip().lower() for a in (f.get("addresses") or "").replace(",", " ").split() if "@" in a],
+            "smtp": {"host": smtp_host, "port": smtp_port, "ssl": smtp_port == 465, "starttls": smtp_port == 587}
+            if smtp_host else None,
+        }
+        return data_to_account(name, data, password), preset.key, ""
+
+    def accounts_view(form: dict | None = None, edit: str | None = None, new: bool = False):
+        names = my_accounts()
+        rows = []
+        for name in names:
+            a = registry.get(name)
+            rows.append({"name": name, "email": a.username, "host": a.host, "status": _status_of(name),
+                         "from_config": registry.from_config(name)})
+        editing = None
+        if edit and edit in names and not registry.from_config(edit):
+            editing = {"acct": registry.get(edit), "data": registry.stored_data(edit) or {}}
+        current = session.get("account")
+        return render_template(
+            "accounts.html", account=current if current in names else (names[0] if names else None),
+            rows=rows, presets=PRESETS, editing=editing, unknown_modes=UNKNOWN_MODES,
+            new=new or not names, form=form or {},
+        )
+
+    @app.get("/accounts")
+    def accounts():
+        return accounts_view(edit=request.args.get("edit"), new=request.args.get("new") == "1")
+
+    @app.post("/accounts")
+    def accounts_post():
+        action = request.form.get("action")
+        names = my_accounts()
+        existing_name = request.form.get("existing") or ""
+        if existing_name and existing_name not in names:
+            abort(404)
+        existing = registry.get(existing_name) if existing_name else None
+        if action in ("test", "save"):
+            account, preset, error = _form_account(existing)
+            if error:
+                flash(error, "error")
+                return accounts_view(request.form.to_dict(), existing_name or None, not existing_name)
+            if action == "test":
+                ok, message = test_connection(account)
+                flash(message + ("" if not ok else " Nothing is saved yet: choose Save to start sorting."), "ok" if ok else "error")
+                return accounts_view(request.form.to_dict(), existing_name or None, not existing_name)
+            owner = (current_user() or admin_name) if not existing else registry.owners().get(existing.name, admin_name)
+            try:
+                registry.save(owner, account, preset)
+            except ConfigError as exc:
+                flash(str(exc), "error")
+                return redirect(url_for("accounts"))
+            session["account"] = account.name
+            flash(f"Saved {account.name}. The sorter connects within a few seconds; the status below shows how it went.", "ok")
+            return redirect(url_for("accounts"))
+        if action == "delete" and existing:
+            if request.form.get("confirm") != "1":
+                flash("Tick the box to confirm. Deleting removes the account's rules and statistics too; your mail stays where it is.", "error")
+                return redirect(url_for("accounts", edit=existing.name))
+            try:
+                registry.delete(existing.name)
+            except ConfigError as exc:
+                flash(str(exc), "error")
+                return redirect(url_for("accounts"))
+            session.pop("account", None)
+            flash(f"Deleted {existing.name}. Your mail on the server is untouched.", "ok")
+            return redirect(url_for("accounts"))
+        abort(400)
+
+    # --- users and passwords -----------------------------------------------
+
+    @app.get("/users")
+    def users():
+        if not is_admin() or not password_required():
+            abort(403 if password_required() else 404)
+        owners = registry.owners()
+        rows = [{"username": admin_name, "is_admin": True, "builtin": True}] + [
+            {**u, "builtin": False} for u in store.list_users() if u["username"] != admin_name
+        ]
+        for r in rows:
+            r["accounts"] = [n for n, o in owners.items() if o == r["username"]]
+        return render_template("users.html", account=session.get("account"), rows=rows)
+
+    @app.post("/users")
+    def users_post():
+        if not is_admin() or not password_required():
+            abort(403)
+        action = request.form.get("action")
+        username = (request.form.get("username") or "").strip().lower()
+        if action == "add":
+            password = request.form.get("password") or ""
+            if not re.fullmatch(r"[a-z0-9._-]{2,32}", username):
+                flash("Usernames use 2 to 32 lowercase letters, digits, dots, dashes or underscores.", "error")
+            elif username == admin_name or store.get_user(username):
+                flash(f"{username} already exists.", "error")
+            elif len(password) < 8:
+                flash("Use a password of at least 8 characters.", "error")
+            else:
+                store.save_user(username, hash_password(password), request.form.get("admin") == "1")
+                flash(f"Added {username}. They can log in now and add their own mail accounts.", "ok")
+        elif action == "delete":
+            user = store.get_user(username)
+            if not user or username == admin_name:
+                abort(400)
+            if request.form.get("confirm") != "1":
+                flash("Tick the box to confirm. Their mail accounts, rules and statistics are deleted too.", "error")
+            else:
+                for name, owner in registry.owners().items():
+                    if owner == username and not registry.from_config(name):
+                        registry.delete(name)
+                store.delete_user(username)
+                flash(f"Deleted {username} and their accounts. Their mail on the server is untouched.", "ok")
+        else:
+            abort(400)
+        return redirect(url_for("users"))
+
+    @app.route("/password", methods=["GET", "POST"])
+    def password_page():
+        if not password_required():
+            abort(404)
+        user = current_user()
+        if request.method == "POST":
+            current = request.form.get("current") or ""
+            new = request.form.get("new") or ""
+            stored = store.get_user(user)
+            ok = check_hash(current, stored["password"]) if stored else password_ok(current)
+            if not ok:
+                flash("Your current password is wrong.", "error")
+            elif len(new) < 8:
+                flash("Use a new password of at least 8 characters.", "error")
+            elif new != request.form.get("again"):
+                flash("The new passwords don't match.", "error")
+            else:
+                if stored:
+                    store.save_user(user, hash_password(new), bool(stored["is_admin"]))
+                else:
+                    path = config.data_dir / PASSWORD_FILE
+                    path.write_text(hash_password(new) + "\n")
+                    path.chmod(0o600)
+                flash("Password changed.", "ok")
+                return redirect(url_for("password_page"))
+        return render_template("password.html", account=session.get("account"))
 
     @app.get("/unsubscribes")
     def unsubscribes():

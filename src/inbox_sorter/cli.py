@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 import signal
 import sys
 import threading
+import time
 
-from .config import Config, ConfigError, load_config
+from .accounts import Registry, fingerprint
+from .config import AccountConfig, Config, ConfigError, load_config
 from .db import Store
 from .mailbox import ImapMailbox, Reconnect, is_at_folder
 from .ollama import Ollama
@@ -22,8 +25,12 @@ DEFAULT_CONFIG = os.environ.get("INBOX_SORTER_CONFIG", "/data/config.yaml")
 MAX_BACKOFF = 600
 
 
-def run_account(config: Config, name: str, store: Store, stop: threading.Event, once: bool) -> None:
-    account = config.account(name)
+def _status(store: Store, name: str, state: str, detail: str = "") -> None:
+    store.set_setting(name, "status", json.dumps({"state": state, "detail": detail, "at": time.time()}))
+
+
+def run_account(config: Config, account: AccountConfig, store: Store, stop: threading.Event, once: bool) -> None:
+    name = account.name
     backoff = 5
     while not stop.is_set():
         mailbox = None
@@ -41,11 +48,17 @@ def run_account(config: Config, name: str, store: Store, stop: threading.Event, 
             backoff = 5
             while not stop.is_set():
                 sorter.run_cycle()
+                _status(store, name, "ok")
                 if once:
                     return
                 # Wakes early when new mail arrives in the inbox (IMAP IDLE);
                 # otherwise rescans the training folders every scan_interval.
-                mailbox.wait_for_changes(account.inbox, config.scan_interval)
+                # Short waits, so a removed or changed account stops promptly.
+                deadline = time.monotonic() + config.scan_interval
+                while not stop.is_set():
+                    left = deadline - time.monotonic()
+                    if left <= 0 or mailbox.wait_for_changes(account.inbox, int(min(30, max(1, left)))):
+                        break
         except Reconnect as exc:
             log.debug("[%s] Reconnecting: %s", name, exc)
             stop.wait(1)
@@ -53,11 +66,68 @@ def run_account(config: Config, name: str, store: Store, stop: threading.Event, 
             if once:
                 raise
             log.error("[%s] %s: %s; reconnecting in %ds", name, type(exc).__name__, exc, backoff)
+            _status(store, name, "error", f"{type(exc).__name__}: {exc}")
             stop.wait(backoff)
             backoff = min(backoff * 2, MAX_BACKOFF)
         finally:
             if mailbox is not None:
                 mailbox.close()
+
+
+class Supervisor:
+    """Runs one worker per account and follows accounts being added, changed or removed."""
+
+    def __init__(self, config: Config, store: Store, registry: Registry, stop: threading.Event):
+        self.config, self.store, self.registry, self.stop = config, store, registry, stop
+        self.workers: dict[str, tuple[str, threading.Event, threading.Thread]] = {}
+
+    def sync(self) -> None:
+        wanted = {a.name: a for a in self.registry.all()}
+        for name, (fp, ev, thread) in list(self.workers.items()):
+            acct = wanted.get(name)
+            if acct is None or fingerprint(acct) != fp:
+                if not ev.is_set():
+                    log.info("[%s] Account %s; stopping its worker", name, "removed" if acct is None else "changed")
+                    ev.set()
+                if not thread.is_alive():
+                    del self.workers[name]
+        for name, acct in wanted.items():
+            if name in self.workers:
+                continue
+            ev = threading.Event()
+            thread = threading.Thread(
+                target=run_account, args=(self.config, acct, self.store, _Either(ev, self.stop), False),
+                name=name, daemon=True,
+            )
+            self.workers[name] = (fingerprint(acct), ev, thread)
+            thread.start()
+
+    def run(self) -> None:
+        while not self.stop.is_set():
+            try:
+                self.sync()
+            except Exception:
+                log.exception("Account supervisor")
+            self.stop.wait(5)
+        for _fp, ev, thread in self.workers.values():
+            ev.set()
+            thread.join(timeout=5)
+
+
+class _Either:
+    """Looks like an Event that is set when either of two events is."""
+
+    def __init__(self, a: threading.Event, b: threading.Event):
+        self.a, self.b = a, b
+
+    def is_set(self) -> bool:
+        return self.a.is_set() or self.b.is_set()
+
+    def wait(self, timeout: float) -> bool:
+        end = time.monotonic() + timeout
+        while not self.is_set() and time.monotonic() < end:
+            self.a.wait(min(0.5, max(0, end - time.monotonic())))
+        return self.is_set()
 
 
 def cmd_run(config: Config, args) -> int:
@@ -66,28 +136,29 @@ def cmd_run(config: Config, args) -> int:
     store = Store(config.db_path)
     store.prune_filed()
     store.prune_events()
+    registry = Registry(config, store)
+    accounts = registry.all()
     log.info(
         "Starting inbox-sorter for %d account(s)%s",
-        len(config.accounts), " in DRY-RUN mode (nothing is moved)" if config.dry_run else "",
+        len(accounts), " in DRY-RUN mode (nothing is moved)" if config.dry_run else "",
     )
     stop = threading.Event()
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
 
-    threads = [
-        threading.Thread(
-            target=run_account, args=(config, a.name, store, stop, args.once),
-            name=a.name, daemon=True,
-        )
-        for a in config.accounts
-    ]
-    if config.web.enabled and not args.once:
-        threads.append(threading.Thread(target=_serve_web, args=(config, store), name="web", daemon=True))
-    for t in threads:
-        t.start()
-    while any(t.is_alive() for t in threads) and not stop.is_set():
+    if args.once:
+        threads = [threading.Thread(target=run_account, args=(config, a, store, stop, True), name=a.name)
+                   for a in accounts]
         for t in threads:
-            t.join(timeout=1)
+            t.start()
+        for t in threads:
+            t.join()
+        return 0
+    if not accounts:
+        log.info("No accounts yet: add one on the web UI's Accounts page")
+    if config.web.enabled:
+        threading.Thread(target=_serve_web, args=(config, store), name="web", daemon=True).start()
+    Supervisor(config, store, registry, stop).run()
     log.info("Stopped")
     return 0
 
@@ -135,7 +206,7 @@ def cmd_set_password(config: Config, args) -> int:
 
 
 def cmd_folders(config: Config, args) -> int:
-    for account in config.accounts:
+    for account in Registry(config, Store(config.db_path)).all():
         if args.account and account.name != args.account:
             continue
         try:
@@ -162,7 +233,7 @@ def cmd_rules(config: Config, args) -> int:
         print(f"{len(rules)} rule(s)")
         return 0
 
-    config.account(args.account)  # validate the name
+    Registry(config, store).get(args.account)  # validate the name
     if args.sender:
         kind, value = "sender", args.sender
     elif args.subject:

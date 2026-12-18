@@ -65,6 +65,14 @@ When it looks right:
 
 The service starts by itself when the Pi boots. Learned rules live in `data/inbox-sorter.sqlite3`; back up the `data` folder if you want to keep them.
 
+### More accounts and more people
+
+Add mail accounts on the web UI's **Accounts** page; pick your provider and fill in the address and (app) password, then **Test connection** and **Save**. As admin, add a login for each person on the **Users** page; they add their own accounts after logging in, and nobody sees anyone else's mail settings or statistics.
+
+For Gmail: turn on 2-Step Verification, create an app password at <https://myaccount.google.com/apppasswords>, and create the @-folders as labels (for example `@SaneLater`, `@SaneNews`, `@SaneBlackHole`).
+
+Back up the whole `data` folder: account passwords in the database are encrypted with `data/secret.key`, and are lost without it.
+
 ### Optional Sanebox folders
 
 Create any of these in your mail app, with exactly this name, to switch the feature on. The sorter picks them up within a few minutes, and the web UI's Settings page shows which ones it found.

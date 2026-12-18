@@ -102,3 +102,10 @@ main.login label { display: flex; flex-direction: column; gap: 4px; color: var(-
 main.login input { font-size: 14px; padding: 8px; }
 main.login button { padding: 8px; }
 header .logout { margin: 0 0 0 8px; }
+
+form.stack { display: flex; flex-direction: column; gap: 10px; max-width: 520px; }
+form.stack label { display: flex; flex-direction: column; gap: 4px; }
+form.stack label.check { flex-direction: row; align-items: center; gap: 8px; }
+details { border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; }
+details[open] { display: flex; flex-direction: column; gap: 10px; }
+summary { cursor: pointer; }

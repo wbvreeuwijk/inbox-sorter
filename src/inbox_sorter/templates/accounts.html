@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% block title %}Accounts · inbox-sorter{% endblock %}
+{% block content %}
+<h1>Mail accounts</h1>
+{% if rows %}
+<div class="card">
+  <table>
+    <tr><th>Account</th><th>Server</th><th>Status</th><th></th></tr>
+    {% for r in rows %}
+    <tr>
+      <td><strong>{{ r.name }}</strong>{% if r.email != r.name %}<br><span class="muted">{{ r.email }}</span>{% endif %}</td>
+      <td class="muted">{{ r.host }}</td>
+      <td>{% if r.status.state == 'ok' %}<span class="pill">working</span> <span class="muted">checked {{ r.status.when }}</span>
+          {% elif r.status.state == 'error' %}<span class="pill">problem</span> {{ r.status.detail }} <span class="muted">({{ r.status.when }})</span>
+          {% else %}<span class="muted">connecting…</span>{% endif %}</td>
+      <td>{% if r.from_config %}<span class="muted">in config.yaml</span>{% else %}<a href="{{ url_for('accounts', edit=r.name) }}">Edit</a>{% endif %}</td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% if not new and not editing %}<p><a href="{{ url_for('accounts', new=1) }}">+ Add a mail account</a></p>{% endif %}
+</div>
+{% endif %}
+
+{% if new or editing %}
+{% set d = editing.data if editing else {} %}
+{% set a = editing.acct if editing else none %}
+{% set smtp = d.get('smtp') or {} %}
+{% macro val(key, fallback) %}{{ form.get(key, fallback) if form else fallback }}{% endmacro %}
+<div class="card">
+  <h2>{{ 'Edit ' ~ a.name if editing else 'Add a mail account' }}</h2>
+  <form method="post" action="{{ url_for('accounts_post') }}" class="stack" autocomplete="off"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="existing" value="{{ a.name if a else '' }}">
+    {% set preset = form.get('preset', d.get('preset', 'gmail')) %}
+    <label>Provider
+      <select name="preset" id="preset">
+        {% for p in presets %}<option value="{{ p.key }}" data-host="{{ p.host }}" data-port="{{ p.port }}" data-smtp-host="{{ p.smtp_host }}" data-smtp-port="{{ p.smtp_port }}" data-help="{{ p.help }}" {{ 'selected' if p.key == preset }}>{{ p.label }}</option>{% endfor %}
+      </select>
+    </label>
+    <p class="muted" id="preset-help"></p>
+    <label>Email address (IMAP username)<input name="username" value="{{ val('username', a.username if a else '') }}" required></label>
+    <label>Password {% if a %}<span class="muted">(leave empty to keep the current one)</span>{% endif %}
+      <input name="password" type="password" value="{{ form.get('password', '') }}" {{ '' if a else 'required' }} autocomplete="new-password"></label>
+    {% if not a %}<label>Name in inbox-sorter <span class="muted">(optional, defaults to the email address)</span><input name="name" value="{{ val('name', '') }}"></label>{% endif %}
+    <details {{ 'open' if preset == 'other' }} id="advanced">
+      <summary>Server settings</summary>
+      <label>IMAP server<input name="host" id="host" value="{{ val('host', a.host if a else '') }}"></label>
+      <label>IMAP port<input name="port" id="port" type="number" value="{{ val('port', a.port if a else 993) }}"></label>
+      {% set sec = form.get('security', 'starttls' if (a and a.starttls) else ('none' if (a and not a.ssl) else 'ssl')) %}
+      <label>Security<select name="security">
+        <option value="ssl" {{ 'selected' if sec == 'ssl' }}>SSL/TLS (port 993)</option>
+        <option value="starttls" {{ 'selected' if sec == 'starttls' }}>STARTTLS (port 143)</option>
+        <option value="none" {{ 'selected' if sec == 'none' }}>None (only on your own network)</option></select></label>
+      <label>SMTP server <span class="muted">(for unsubscribe emails and nothing else)</span><input name="smtp_host" id="smtp_host" value="{{ val('smtp_host', smtp.get('host', '')) }}"></label>
+      <label>SMTP port<input name="smtp_port" id="smtp_port" type="number" value="{{ val('smtp_port', smtp.get('port', 465)) }}"></label>
+      <label>Other addresses of yours <span class="muted">(aliases, separated by spaces)</span><input name="addresses" value="{{ val('addresses', (a.addresses|join(' ')) if a else '') }}"></label>
+    </details>
+    <label>Unknown senders<select name="unknown_senders">
+      {% set um = form.get('unknown_senders', a.unknown_senders if a else 'strict') %}
+      {% for m in unknown_modes %}<option {{ 'selected' if m == um }}>{{ m }}</option>{% endfor %}</select></label>
+    {% set tr = form.get('trash', '1' if (a and a.trash_folder) else '') %}
+    <label class="check"><input type="checkbox" name="trash" value="1" {{ 'checked' if tr == '1' }}> Move black-holed mail on to the Trash after the grace period</label>
+    <div class="toolbar">
+      <button class="primary" name="action" value="save">Save</button>
+      <button name="action" value="test" formnovalidate>Test connection</button>
+      <a href="{{ url_for('accounts') }}" class="muted">Cancel</a>
+    </div>
+  </form>
+  {% if a %}
+  <form method="post" action="{{ url_for('accounts_post') }}" class="inline" style="margin-top:16px"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="existing" value="{{ a.name }}"><input type="hidden" name="action" value="delete">
+    <label class="muted"><input type="checkbox" name="confirm" value="1"> Delete this account with its rules and statistics (your mail stays)</label>
+    <button>Delete</button>
+  </form>
+  {% endif %}
+</div>
+<script>
+(function () {
+  var sel = document.getElementById('preset');
+  var help = document.getElementById('preset-help');
+  function apply(fill) {
+    var o = sel.options[sel.selectedIndex];
+    help.textContent = o.dataset.help || '';
+    if (o.value === 'other') { document.getElementById('advanced').open = true; return; }
+    if (!fill) return;
+    document.getElementById('host').value = o.dataset.host;
+    document.getElementById('port').value = o.dataset.port;
+    document.getElementById('smtp_host').value = o.dataset.smtpHost;
+    document.getElementById('smtp_port').value = o.dataset.smtpPort;
+  }
+  sel.addEventListener('change', function () { apply(true); });
+  apply(!document.getElementById('host').value);
+})();
+</script>
+{% endif %}
+{% endblock %}

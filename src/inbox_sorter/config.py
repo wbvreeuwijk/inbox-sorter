@@ -239,8 +239,7 @@ def load_config(path: str | Path) -> Config:
                 addresses=[a.lower().strip() for a in item.get("addresses") or []],
             )
         )
-    if not accounts:
-        raise ConfigError("The config has no accounts")
+    # Accounts can also be added in the web UI, so the config may list none.
     names = [a.name for a in accounts]
     if len(set(names)) != len(names):
         raise ConfigError("Account names must be unique")

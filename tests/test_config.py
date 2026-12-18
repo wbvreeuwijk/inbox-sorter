@@ -48,7 +48,6 @@ def test_env_overrides_dry_run(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("text", [
-    "accounts: []",
     "accounts: [{name: a, host: h, username: u}]",
     "accounts: [{name: a, host: h, username: u, password: p, rules: [{folder: x}]}]",
 ])
@@ -56,3 +55,9 @@ def test_invalid_configs(tmp_path, text, monkeypatch):
     monkeypatch.delenv("INBOX_SORTER_DRY_RUN", raising=False)
     with pytest.raises(ConfigError):
         load_config(write(tmp_path, text))
+
+
+def test_config_without_accounts_is_fine(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("accounts: []\n")
+    assert load_config(path).accounts == []
