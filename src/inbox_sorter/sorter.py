@@ -672,8 +672,8 @@ class Sorter:
         if self.store.is_contact(self.name, sender):
             return None, ""  # someone you've written to
         if is_bulk(msg):
-            folder = self._leaf_folder(NEWS_NAME) or self._leaf_folder(LATER_NAME)
-            return folder, "bulk mail"
+            # Newsletters only reach @SaneNews through a rule; without one they wait in @SaneLater.
+            return self.later, "bulk mail"
         if mode == "strict":
             return self._leaf_folder(LATER_NAME), "unknown sender"
         return None, ""

@@ -530,7 +530,8 @@ def test_strict_mode_files_strangers_and_bulk_mail(store):
     report = sorter.run_cycle()
     assert mb.find("INBOX", "friend@home.org") and mb.find("INBOX", "me@home.nl")
     assert mb.find(FALLBACK, "stranger@corp.com")
-    assert mb.find(NEWS, "news@paper.com") and mb.find(NEWS, "alerts@service.com")
+    # Without a rule, newsletters wait in @SaneLater too, even with an @SaneNews folder.
+    assert mb.find(FALLBACK, "news@paper.com") and mb.find(FALLBACK, "alerts@service.com")
     assert report.total_moved == 3
     assert store.action_totals("test", 7)["auto"] == 3
     # No rule is stored for auto-sorted senders, so writing to them later keeps their mail in.
