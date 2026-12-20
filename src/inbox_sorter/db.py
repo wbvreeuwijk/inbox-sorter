@@ -11,7 +11,7 @@ from pathlib import Path
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS rules (
     account    TEXT NOT NULL,
-    kind       TEXT NOT NULL CHECK (kind IN ('sender', 'domain', 'subject')),
+    kind       TEXT NOT NULL CHECK (kind IN ('sender', 'domain', 'subject', 'sender_subject')),
     value      TEXT NOT NULL,
     folder     TEXT NOT NULL,
     source     TEXT NOT NULL,
@@ -46,6 +46,13 @@ CREATE TABLE IF NOT EXISTS folder_expiry (
     account TEXT NOT NULL,
     folder  TEXT NOT NULL,
     days    INTEGER NOT NULL,     -- mail older than this moves to the archive
+    PRIMARY KEY (account, folder)
+);
+
+CREATE TABLE IF NOT EXISTS folder_delete (
+    account TEXT NOT NULL,
+    folder  TEXT NOT NULL,
+    days    INTEGER NOT NULL,     -- mail older than this is deleted (moved to the trash)
     PRIMARY KEY (account, folder)
 );
 
@@ -206,6 +213,7 @@ ASSP_HAM = "assp_ham"      # reported to ASSP as not spam
 ASSP_REPLY = "assp_reply"  # a reply from ASSP to a report
 ASSP_FAILED = "assp_failed"
 ARCHIVED = "archived"      # expired out of an @-folder into the archive folder
+DELETED = "deleted"        # older than its folder's delete-after days
 
 
 @dataclass(frozen=True)
@@ -236,16 +244,16 @@ class Store:
             self._migrate_rules_kinds()
 
     def _migrate_rules_kinds(self) -> None:
-        """Older databases only allowed sender and domain rules; add subject rules."""
+        """Older databases allowed fewer rule kinds; widen the CHECK constraint."""
         row = self._conn.execute(
             "SELECT sql FROM sqlite_master WHERE type='table' AND name='rules'"
         ).fetchone()
-        if row and "'subject'" not in row[0]:
+        if row and "'sender_subject'" not in row[0]:
             self._conn.executescript("""
                 ALTER TABLE rules RENAME TO rules_old;
                 CREATE TABLE rules (
                     account    TEXT NOT NULL,
-                    kind       TEXT NOT NULL CHECK (kind IN ('sender', 'domain', 'subject')),
+                    kind       TEXT NOT NULL CHECK (kind IN ('sender', 'domain', 'subject', 'sender_subject')),
                     value      TEXT NOT NULL,
                     folder     TEXT NOT NULL,
                     source     TEXT NOT NULL,
@@ -427,6 +435,26 @@ class Store:
                     (account, folder, days),
                 )
 
+    def folder_delete(self, account: str) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT folder, days FROM folder_delete WHERE account=?", (account,)
+            ).fetchall()
+        return {r["folder"]: r["days"] for r in rows}
+
+    def set_folder_delete(self, account: str, folder: str, days: int | None) -> None:
+        with self._lock, self._conn:
+            if days is None:
+                self._conn.execute(
+                    "DELETE FROM folder_delete WHERE account=? AND folder=?", (account, folder)
+                )
+            else:
+                self._conn.execute(
+                    """INSERT INTO folder_delete (account, folder, days) VALUES (?, ?, ?)
+                       ON CONFLICT (account, folder) DO UPDATE SET days=excluded.days""",
+                    (account, folder, days),
+                )
+
     def add_archive_exempt(self, account: str, message_id: str) -> None:
         with self._lock, self._conn:
             self._conn.execute(
@@ -590,6 +618,17 @@ class Store:
             rows = self._conn.execute(
                 "SELECT * FROM rules WHERE account=? AND kind='subject' ORDER BY length(value) DESC",
                 (account,),
+            ).fetchall()
+        return [Rule(**dict(r)) for r in rows]
+
+    def sender_subject_rules(self, account: str, sender: str) -> list[Rule]:
+        """Subject rules that only apply to one sender (value "sender|pattern")."""
+        prefix = sender.lower() + "|"
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT * FROM rules WHERE account=? AND kind='sender_subject'
+                   AND substr(value, 1, ?) = ? ORDER BY length(value) DESC""",
+                (account, len(prefix), prefix),
             ).fetchall()
         return [Rule(**dict(r)) for r in rows]
 

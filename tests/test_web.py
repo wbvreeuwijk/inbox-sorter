@@ -243,3 +243,28 @@ def test_favicon_is_served_without_login(tmp_path):
     assert r.status_code == 200 and r.data[:4] == b"\x00\x00\x01\x00"
     assert client.get("/static/favicon.svg").status_code == 200
     assert b"favicon.svg" in client.get("/login").data
+
+
+def test_delete_after_days_and_sender_subject_rules(setup):
+    client, store = setup
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "days": "30", "delete": "365"})
+    assert store.folder_expiry("me") == {"@SaneLater": 30}
+    assert store.folder_delete("me") == {"@SaneLater": 365}
+    page = client.get("/archive", headers=AUTH).data
+    assert b"delete after 365 days" in page and b"Archive &amp; delete" in page
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "days": "", "delete": ""})
+    assert store.folder_delete("me") == {} and store.folder_expiry("me") == {}
+    # The archive folder itself can only get a delete-after.
+    store.set_account_folders("me", ["INBOX", "@SaneLater"], None, "@SaneArchive")
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneArchive", "days": "5", "delete": "400"})
+    assert store.folder_delete("me") == {"@SaneArchive": 400} and store.folder_expiry("me") == {}
+
+    client.post("/rules", headers=POST, data={"account": "me", "action": "add", "kind": "sender_subject",
+                                              "value": "Shop@Example.com | Invoice", "folder": "@SaneLater"})
+    (rule,) = store.sender_subject_rules("me", "shop@example.com")
+    assert rule.value == "shop@example.com|invoice"
+    rules = client.get("/rules?account=me", headers=AUTH).data
+    assert b"with subject like" in rules and b"sender + subject" in rules
+    r = client.post("/rules", headers=POST, data={"account": "me", "action": "add", "kind": "sender_subject",
+                                                  "value": "no-bar", "folder": "@SaneLater"})
+    assert b"sender | subject words" in client.get(r.headers["Location"]).data

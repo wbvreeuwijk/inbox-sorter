@@ -5,7 +5,7 @@
 <div class="card">
   <table>
     <tr><th>When (UTC)</th><th>What</th><th>Sender</th><th>Folder</th><th>Details</th></tr>
-    {% set labels = {'moved': 'Filed', 'trashed': 'Trashed', 'learned': 'Learned', 'moved_back': 'Moved back', 'unsubscribe': 'Unsubscribe', 'auto': 'Auto-sorted', 'archived': 'Archived', 'cc': 'CC', 'autoreply': 'Auto-reply', 'snoozed': 'Back from snooze', 'ai': 'Filed by AI', 'ai_guess': 'AI guess', 'assp_spam': 'Reported as spam', 'assp_ham': 'Reported as not spam', 'assp_reply': 'ASSP reply', 'assp_failed': 'ASSP report failed'} %}
+    {% set labels = {'moved': 'Filed', 'trashed': 'Trashed', 'learned': 'Learned', 'moved_back': 'Moved back', 'unsubscribe': 'Unsubscribe', 'auto': 'Auto-sorted', 'archived': 'Archived', 'deleted': 'Deleted (old)', 'cc': 'CC', 'autoreply': 'Auto-reply', 'snoozed': 'Back from snooze', 'ai': 'Filed by AI', 'ai_guess': 'AI guess', 'assp_spam': 'Reported as spam', 'assp_ham': 'Reported as not spam', 'assp_reply': 'ASSP reply', 'assp_failed': 'ASSP report failed'} %}
     {% for e in events %}
     <tr><td class="muted">{{ e.ts }}</td><td>{{ labels.get(e.action, e.action) }}</td><td>{{ e.sender }}</td><td>{{ e.folder }}</td><td class="muted">{{ e.detail }}</td></tr>
     {% else %}

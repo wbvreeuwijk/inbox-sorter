@@ -18,7 +18,7 @@
     {% set here = request.endpoint %}
     <a href="{{ url_for('dashboard', account=account) }}" class="{{ 'active' if here == 'dashboard' }}">Statistics</a>
     <a href="{{ url_for('rules', account=account) }}" class="{{ 'active' if here == 'rules' }}">Rules</a>
-    <a href="{{ url_for('archive', account=account) }}" class="{{ 'active' if here == 'archive' }}">Archive</a>
+    <a href="{{ url_for('archive', account=account) }}" class="{{ 'active' if here == 'archive' }}">Archive &amp; delete</a>
     <a href="{{ url_for('deepclean', account=account) }}" class="{{ 'active' if here == 'deepclean' }}">Deep Clean</a>
     <a href="{{ url_for('snoozed', account=account) }}" class="{{ 'active' if here == 'snoozed' }}">Snoozed</a>
     <a href="{{ url_for('noreplies', account=account) }}" class="{{ 'active' if here == 'noreplies' }}">No replies</a>

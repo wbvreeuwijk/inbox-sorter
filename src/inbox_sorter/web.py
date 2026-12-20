@@ -299,10 +299,19 @@ def create_app(config: Config, store: Store) -> Flask:
         folder = request.form.get("folder")
         if kind == "subject":
             value = (request.form.get("value") or "").strip().lower()
-        if kind not in ("sender", "domain", "subject") or not value:
-            flash("Enter a sender address, a domain or subject text.", "error")
+        if kind == "sender_subject":
+            raw = (request.form.get("value") or "").strip().lower()
+            who, _, text = raw.partition("|")
+            value = f"{who.strip()}|{text.strip()}" if text.strip() else ""
+        if kind not in ("sender", "domain", "subject", "sender_subject") or not value:
+            if kind == "sender_subject":
+                flash('Write it as "sender | subject words", for example "shop@example.com | invoice".', "error")
+            else:
+                flash("Enter a sender address, a domain or subject text.", "error")
         elif kind == "subject" and len(value) < 3:
             flash("Subject text needs at least 3 characters, or it would match too much.", "error")
+        elif kind == "sender_subject" and ("@" not in value.split("|")[0] or len(value.split("|", 1)[1]) < 3):
+            flash("Use a full sender address and at least 3 characters of subject text.", "error")
         elif kind == "sender" and "@" not in value:
             flash(f"{value!r} is not an email address. Use a domain rule for whole domains.", "error")
         elif action in ("add", "update"):
@@ -310,7 +319,13 @@ def create_app(config: Config, store: Store) -> Flask:
                 flash(f"{folder} can't be used: only the inbox and folders starting with @.", "error")
                 return redirect(url_for("rules", account=account))
             store.set_rule(account, kind, value, folder, "manual")
-            label = f'Subject containing "{value}"' if kind == "subject" else f"{kind.capitalize()} {value}"
+            if kind == "subject":
+                label = f'Subject like "{value}"'
+            elif kind == "sender_subject":
+                who, text = value.split("|", 1)
+                label = f'Mail from {who} with a subject like "{text}"'
+            else:
+                label = f"{kind.capitalize()} {value}"
             flash(f"{label} now goes to {folder}.", "ok")
         elif action == "delete":
             if store.delete_rule(account, kind, value):
@@ -325,29 +340,58 @@ def create_app(config: Config, store: Store) -> Flask:
         account = current_account()
         folders, blackhole = store.get_account_folders(account)
         inbox = acct(account).inbox
-        expiry = store.folder_expiry(account)
-        rows = [{"folder": f, "days": expiry.get(f)} for f in folders if f != inbox]
+        expiry, delete = store.folder_expiry(account), store.folder_delete(account)
+        archive_folder = store.get_archive_folder(account)
+        rows = [
+            {"folder": f, "days": expiry.get(f), "delete": delete.get(f), "can_archive": True}
+            for f in folders if f != inbox
+        ]
+        if archive_folder:
+            rows.append({"folder": archive_folder, "days": None, "delete": delete.get(archive_folder), "can_archive": False})
         return render_template(
             "archive.html", account=account, rows=rows,
-            archive=store.get_archive_folder(account), archive_name=ARCHIVE_NAME,
+            archive=archive_folder, archive_name=ARCHIVE_NAME,
         )
+
+    def _days(raw: str | None) -> int | None:
+        """Days from the form: None for empty; ValueError if not 1-36500."""
+        raw = (raw or "").strip()
+        if not raw:
+            return None
+        if not raw.isdigit() or not 1 <= int(raw) <= 36500:
+            raise ValueError
+        return int(raw)
 
     @app.post("/archive")
     def archive_post():
         account = current_account()
         folders, _ = store.get_account_folders(account)
+        archive_folder = store.get_archive_folder(account)
         folder = request.form.get("folder", "")
-        raw = (request.form.get("days") or "").strip()
-        if folder not in folders or folder == acct(account).inbox:
+        can_archive = folder in folders and folder != acct(account).inbox
+        if not can_archive and not (archive_folder and folder == archive_folder):
             flash(f"{folder} can't expire: only @-folders can.", "error")
-        elif not raw:
-            store.set_folder_expiry(account, folder, None)
-            flash(f"Mail in {folder} no longer expires.", "ok")
-        elif not raw.isdigit() or not 1 <= int(raw) <= 36500:
+            return redirect(url_for("archive", account=account))
+        try:
+            days = _days(request.form.get("days")) if can_archive else None
+            delete = _days(request.form.get("delete"))
+        except ValueError:
             flash("Enter a number of days between 1 and 36500, or leave it empty for never.", "error")
+            return redirect(url_for("archive", account=account))
+        if can_archive:
+            store.set_folder_expiry(account, folder, days)
+        store.set_folder_delete(account, folder, delete)
+        parts = []
+        if days:
+            parts.append(f"move to the archive after {days} days")
+        if delete:
+            parts.append(f"be deleted after {delete} days")
+        if days and delete and delete <= days:
+            flash(f"Mail in {folder} will be deleted after {delete} days, before it would be archived.", "ok")
+        elif parts:
+            flash(f"Mail in {folder} will " + " and ".join(parts) + ".", "ok")
         else:
-            store.set_folder_expiry(account, folder, int(raw))
-            flash(f"Mail in {folder} older than {int(raw)} days will move to the archive.", "ok")
+            flash(f"Mail in {folder} stays there forever.", "ok")
         return redirect(url_for("archive", account=account))
 
     @app.post("/settings/unknown")

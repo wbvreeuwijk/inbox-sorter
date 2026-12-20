@@ -1,30 +1,39 @@
 {% extends "base.html" %}
-{% block title %}Archive · inbox-sorter{% endblock %}
+{% block title %}Archive &amp; delete · inbox-sorter{% endblock %}
 {% block content %}
-<h1>Archive</h1>
+<h1>Archive &amp; delete</h1>
 <div class="card">
   <p class="muted" style="margin-top:0">Give an @-folder an expiry in days, and mail in it older than that moves to
     {% if archive %}<strong>{{ archive }}</strong>{% else %}the archive folder{% endif %}.
-    Leave it empty to keep mail in the folder forever. Mail you take back out of the archive isn't archived again.</p>
+    Give it a delete-after in days, and mail older than that is deleted: it goes to your Trash folder when the server has one, otherwise it is removed for good.
+    Leave a box empty for never. Mail you take back out of the archive isn't archived again.
+    When both are set, whichever is shorter happens first; set a delete-after on the archive folder to clean that up too.</p>
   {% if not archive %}
-  <div class="flash error">There's no <code>{{ archive_name }}</code> folder on the server yet. Create one in your mail app and it will be picked up within a few minutes. Until then nothing is archived.</div>
+  <div class="flash error">There's no <code>{{ archive_name }}</code> folder on the server yet. Create one in your mail app and it will be picked up within a few minutes. Until then nothing is archived (deleting still works).</div>
   {% endif %}
   {% if rows %}
   <table>
-    <tr><th>Folder</th><th>Expire mail older than</th><th>Currently</th></tr>
+    <tr><th>Folder</th><th>Archive after</th><th>Delete after</th><th></th><th>Currently</th></tr>
     {% for r in rows %}
     <tr>
       <td>{{ r.folder }}</td>
+      <td>{% if r.can_archive %}
+        <input form="f{{ loop.index }}" name="days" type="number" min="1" max="36500" placeholder="never" value="{{ r.days or '' }}" aria-label="Archive after days for {{ r.folder }}" style="width:90px">
+        <span class="muted">days</span>
+        {% else %}<span class="muted">this is the archive</span>{% endif %}</td>
       <td>
-        <form method="post" class="inline" action="{{ url_for('archive_post') }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
-          <input type="hidden" name="account" value="{{ account }}">
-          <input type="hidden" name="folder" value="{{ r.folder }}">
-          <input name="days" type="number" min="1" max="36500" placeholder="never" value="{{ r.days or '' }}" aria-label="Expiry in days for {{ r.folder }}" style="width:100px">
-          <span class="muted">days</span>
-          <button class="primary">Save</button>
-        </form>
+        <input form="f{{ loop.index }}" name="delete" type="number" min="1" max="36500" placeholder="never" value="{{ r.delete or '' }}" aria-label="Delete after days for {{ r.folder }}" style="width:90px">
+        <span class="muted">days</span>
       </td>
-      <td>{% if r.days %}after {{ r.days }} days{% else %}<span class="muted">never</span>{% endif %}</td>
+      <td><form method="post" class="inline" action="{{ url_for('archive_post') }}" id="f{{ loop.index }}"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+        <input type="hidden" name="account" value="{{ account }}">
+        <input type="hidden" name="folder" value="{{ r.folder }}">
+        <button class="primary">Save</button></form></td>
+      <td>
+        {% if r.days %}archive after {{ r.days }} days{% endif %}{% if r.days and r.delete %}, {% endif %}
+        {% if r.delete %}delete after {{ r.delete }} days{% endif %}
+        {% if not r.days and not r.delete %}<span class="muted">kept forever</span>{% endif %}
+      </td>
     </tr>
     {% endfor %}
   </table>

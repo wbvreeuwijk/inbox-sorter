@@ -175,9 +175,11 @@ def _parse_rule(raw: dict, account: str) -> ManualRule:
     sender = raw.get("sender")
     domain = raw.get("domain")
     subject = raw.get("subject")
-    if not folder or sum(bool(x) for x in (sender, domain, subject)) != 1:
+    combo = bool(sender and subject and not domain)  # a subject rule for one sender
+    if not folder or (sum(bool(x) for x in (sender, domain, subject)) != 1 and not combo):
         raise ConfigError(
-            f"Account {account!r}: each rule needs a folder and exactly one of sender, domain or subject"
+            f"Account {account!r}: each rule needs a folder and one of sender, domain or subject"
+            " (or sender and subject together)"
         )
     return ManualRule(
         folder=folder,

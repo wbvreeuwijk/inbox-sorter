@@ -8,7 +8,8 @@ import pytest
 from inbox_sorter.config import AccountConfig, ManualRule
 from inbox_sorter.db import Store
 from inbox_sorter.mailbox import Message
-from inbox_sorter.sorter import Sorter, domain_candidates
+from inbox_sorter import db
+from inbox_sorter.sorter import CycleReport, Sorter, domain_candidates
 from inbox_sorter.unsubscribe import Result
 
 
@@ -205,7 +206,7 @@ def test_training_by_moving_into_a_folder(store):
 
 def test_moving_back_to_inbox_retrains(store):
     sorter, mb = make(store)
-    mb.deliver(LATER, "boss@work.com")
+    store.set_rule("test", "sender", "boss@work.com", LATER, "manual")
     sorter.run_cycle()
     mb.deliver("INBOX", "boss@work.com")
     sorter.run_cycle()
@@ -234,7 +235,7 @@ def test_own_moves_do_not_count_as_training(store):
 
 def test_moving_between_training_folders_retrains(store):
     sorter, mb = make(store)
-    mb.deliver(LATER, "n@paper.com")
+    store.set_rule("test", "sender", "n@paper.com", LATER, "manual")
     sorter.run_cycle()
     mb.deliver("INBOX", "n@paper.com")
     sorter.run_cycle()
@@ -783,3 +784,104 @@ def test_fallback_folder_is_never_learned_from(store):
     mb.user_move(NEWS, msg.uid, FALLBACK)
     sorter.run_cycle()
     assert store.get_rule("test", "sender", "a@deals.com").folder == FALLBACK
+
+
+# --- subject rules: fuzzy matching and one sender split over two folders ---
+
+def test_fuzzy_subject_matching():
+    from inbox_sorter import subjects
+    assert subjects.matches("invoice", "Your INVOICE 2024-117 for May")
+    assert subjects.matches("invoice", "RE: Invoices for June")  # plural, prefix
+    assert subjects.matches("factuur", "Uw factuur van maart")
+    assert subjects.matches("monthly statement", "Monthly statment (October)")  # typo
+    assert not subjects.matches("monthly statement", "Weekly newsletter")
+    assert subjects.pattern("Re: Invoice #123 for May 2026") == "invoice"
+    assert subjects.pattern("12-05") == ""
+    assert subjects.matches("café menu", "Cafe menu of the week")
+    assert not subjects.matches("statement", "Statment", threshold=100)
+
+
+def test_subject_rules_match_fuzzily(store):
+    sorter, mb = make(store)
+    store.set_rule("test", "subject", "monthly statement", NEWS, "manual")
+    sorter.run_cycle()
+    uid = mb.deliver("INBOX", "bank@bank.com")
+    mb.folders["INBOX"][uid] = dataclasses.replace(mb.folders["INBOX"][uid], subject="Your Monthly Statment for May")
+    sorter.run_cycle()
+    assert len(mb.find(NEWS, "bank@bank.com")) == 1
+
+
+def _deliver_subject(mb, folder, sender, subject):
+    uid = mb.deliver(folder, sender)
+    mb.folders[folder][uid] = dataclasses.replace(mb.folders[folder][uid], subject=subject)
+    return uid
+
+
+def test_one_sender_in_two_folders_learns_a_subject_rule(store):
+    sorter, mb = make(store)
+    _deliver_subject(mb, NEWS, "shop@store.com", "Weekly deals")
+    sorter.run_cycle()  # seeds shop@store.com -> NEWS
+    assert sorter.folder_for("shop@store.com") == NEWS
+
+    uid = _deliver_subject(mb, "INBOX", "shop@store.com", "Invoice 2026-001 for your order")
+    sorter.run_cycle()
+    (msg,) = mb.find(NEWS, "shop@store.com")[-1:]
+    assert msg.subject.startswith("Invoice")
+    mb.user_move(NEWS, msg.uid, LATER)  # the user files invoices elsewhere
+    sorter.run_cycle()
+
+    # The sender keeps its rule; invoices from it get their own.
+    assert sorter.folder_for("shop@store.com") == NEWS
+    (rule,) = store.sender_subject_rules("test", "shop@store.com")
+    assert (rule.value, rule.folder) == ("shop@store.com|invoice order", LATER)
+
+    _deliver_subject(mb, "INBOX", "shop@store.com", "RE: Invoices 2026-002 for your order")
+    _deliver_subject(mb, "INBOX", "shop@store.com", "Weekend deals")
+    sorter.run_cycle()
+    assert [m.subject for m in mb.find(LATER, "shop@store.com")][-1].startswith("RE: Invoices")
+    assert mb.find(NEWS, "shop@store.com")[-1].subject == "Weekend deals"
+
+    # Moving such mail back to the sender's usual folder removes the subject rule.
+    msg = mb.find(LATER, "shop@store.com")[-1]
+    mb.user_move(LATER, msg.uid, NEWS)
+    sorter.run_cycle()
+    assert store.sender_subject_rules("test", "shop@store.com") == []
+
+
+def test_sender_moves_whole_when_nothing_is_left_in_the_old_folder(store):
+    sorter, mb = make(store)
+    store.set_rule("test", "sender", "x@y.com", NEWS, "manual")
+    sorter.run_cycle()
+    _deliver_subject(mb, "INBOX", "x@y.com", "Hello there")
+    sorter.run_cycle()
+    msg = mb.find(NEWS, "x@y.com")[-1]
+    mb.user_move(NEWS, msg.uid, LATER)
+    sorter.run_cycle()
+    assert sorter.folder_for("x@y.com") == LATER
+    assert store.sender_subject_rules("test", "x@y.com") == []
+
+
+def test_delete_after_days_moves_old_mail_to_trash(store):
+    sorter, mb = make(store)
+    sorter.run_cycle()
+    mb.deliver(NEWS, "old@news.com", date=dt.datetime(2026, 1, 1, 9, 0))
+    mb.deliver(NEWS, "new@news.com", date=dt.datetime(2026, 12, 16, 9, 0))
+    store.set_folder_delete("test", NEWS, 30)
+    report = CycleReport()
+    sorter.delete_old_mail(report, today=dt.date(2026, 12, 20))
+    assert report.deleted == 1
+    assert mb.find(TRASH, "old@news.com") and not mb.find(NEWS, "old@news.com")
+    assert mb.find(NEWS, "new@news.com")
+    assert store.recent_events("test")[0]["action"] == db.DELETED
+
+
+def test_delete_after_days_without_trash_deletes_and_honours_dry_run(store):
+    sorter, mb = make(store, trash=None, dry_run=True)
+    sorter.run_cycle()
+    mb.deliver(NEWS, "old@news.com", date=dt.datetime(2026, 1, 1, 9, 0))
+    store.set_folder_delete("test", NEWS, 30)
+    sorter.delete_old_mail(CycleReport(), today=dt.date(2026, 12, 20))
+    assert mb.find(NEWS, "old@news.com")  # dry run
+    sorter.dry_run = False
+    sorter.delete_old_mail(CycleReport(), today=dt.date(2026, 12, 20))
+    assert not mb.find(NEWS, "old@news.com")

@@ -115,11 +115,14 @@ accounts:
     # Times, the Daily Digest and the black-hole grace period are on the
     # web UI's Settings page.
 
-    # Optional fixed rules. A subject rule beats everything; a sender rule
+    # Optional fixed rules. A sender+subject rule beats everything, then subject; a sender rule
     # beats a domain rule; a domain rule also covers subdomains. These are
     # re-applied on every start.
     rules:
       - domain: example-shop.com
         folder: "@SaneLater"   # must be the inbox or an @-folder
-      # - subject: invoice     # subject contains this text, any case
+      # - subject: invoice     # subject like this (loose match, see README)
       #   folder: "@SaneReceipts"
+      # - sender: shop@example.com   # sender and subject together:
+      #   subject: invoice           # only this sender's invoices
+      #   folder: "@SaneBulk"

@@ -229,12 +229,17 @@ def cmd_rules(config: Config, args) -> int:
     if args.rules_cmd == "list":
         rules = store.list_rules(args.account)
         for r in rules:
-            print(f"{r.account:12} {r.folder:24} {r.kind:7} {r.value:40} {r.source}")
+            print(f"{r.account:12} {r.folder:24} {r.kind:14} {r.value:40} {r.source}")
         print(f"{len(rules)} rule(s)")
         return 0
 
     Registry(config, store).get(args.account)  # validate the name
-    if args.sender:
+    if not (args.sender or args.domain or args.subject) or (args.domain and (args.sender or args.subject)):
+        print("Give --sender, --domain or --subject (or --sender with --subject).")
+        return 2
+    if args.sender and args.subject:
+        kind, value = "sender_subject", f"{args.sender.strip()}|{args.subject.strip()}"
+    elif args.sender:
         kind, value = "sender", args.sender
     elif args.subject:
         kind, value = "subject", args.subject.strip()
@@ -274,10 +279,9 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("add", "remove"):
         r = rsub.add_parser(name)
         r.add_argument("--account", required=True)
-        target = r.add_mutually_exclusive_group(required=True)
-        target.add_argument("--sender")
-        target.add_argument("--domain")
-        target.add_argument("--subject", help="Text the subject contains")
+        r.add_argument("--sender")
+        r.add_argument("--domain")
+        r.add_argument("--subject", help="Subject words (with --sender: only for that sender)")
         if name == "add":
             r.add_argument("--folder", required=True)
     return p

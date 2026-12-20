@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from . import assp as assp_mod, classifier, db
+from . import assp as assp_mod, classifier, db, subjects
 from .config import AccountConfig
 from .db import Store
 from . import settings
@@ -33,6 +33,7 @@ chello.nl hetnet.nl telfort.nl upcmail.nl quicknet.nl casema.nl tiscali.nl onlin
 
 ARCHIVE_BATCH_LOG = 5
 AI_SEED_PER_FOLDER = 150  # examples read from each folder when the model starts
+SUBJECT_FLIP = 3  # this many subject rules sending a sender to one folder: move the sender itself
 
 
 ARCHIVE_NAME = "@SaneArchive"
@@ -101,6 +102,7 @@ class CycleReport:
     moved_back: int = 0
     unsubscribed: int = 0
     archived: int = 0
+    deleted: int = 0
 
     @property
     def total_moved(self) -> int:
@@ -235,7 +237,9 @@ class Sorter:
         if not self.folders:
             self.refresh_folders()
         for rule in self.account.rules:
-            if rule.sender:
+            if rule.sender and rule.subject:
+                kind, value = "sender_subject", f"{rule.sender}|{rule.subject}"
+            elif rule.sender:
                 kind, value = "sender", rule.sender
             elif rule.subject:
                 kind, value = "subject", rule.subject
@@ -263,11 +267,29 @@ class Sorter:
         return None
 
     def subject_rule(self, subject: str):
-        text = subject.lower()
-        for rule in self.store.subject_rules(self.name):
-            if rule.value in text:
-                return rule
-        return None
+        """The best matching subject rule; exact text wins over a fuzzy match."""
+        return self._best_subject(self.store.subject_rules(self.name), subject, lambda r: r.value)
+
+    def sender_subject_rule(self, sender: str, subject: str):
+        """A subject rule learned for this one sender, if the subject matches one."""
+        if not sender:
+            return None
+        rules = self.store.sender_subject_rules(self.name, sender)
+        return self._best_subject(rules, subject, lambda r: r.value.split("|", 1)[1])
+
+    def _best_subject(self, rules, subject: str, text_of):
+        threshold = self.setting("subject_similarity")
+        best, best_score = None, 0.0
+        for rule in rules:
+            text = text_of(rule)
+            if not subjects.matches(text, subject, threshold):
+                continue
+            score = subjects.similarity(text, subject)
+            if score > best_score:
+                best, best_score = rule, score
+                if score >= 1.0:
+                    break
+        return best
 
     def setting(self, key: str):
         return settings.get(self.store, self.name, key)
@@ -304,6 +326,10 @@ class Sorter:
             return False
         if folder == self.later:
             return self._unlearn(sender, folder, source, bootstrap=not overwrite)
+        if overwrite:
+            handled = self._learn_subject(msg, folder, source)
+            if handled is not None:
+                return handled
         existing = self.store.get_rule(self.name, "sender", sender)
         if existing and not overwrite:
             return False
@@ -321,6 +347,48 @@ class Sorter:
         if folder != self.account.inbox:
             changed = self._promote_domain(sender.rsplit("@", 1)[1], folder, source) or changed
         return changed
+
+    def _learn_subject(self, msg: Message, folder: str, source: str) -> bool | None:
+        """One sender, two folders: learn the subject instead of moving the whole sender.
+
+        Returns None when an ordinary sender rule should be learned instead.
+        """
+        sender = msg.sender
+        current = self.sender_subject_rule(sender, msg.subject)
+        default = self.folder_for(sender)
+        if current:
+            if current.folder == folder:
+                return False
+            if folder == default:
+                self.store.delete_rule(self.name, current.kind, current.value)
+                log.info("[%s] Learned (%s): %s back to its usual %s", self.name, source, current.value, folder)
+                self.store.log_event(self.name, db.LEARNED, sender, folder, f"{source}, subject rule removed")
+                return True
+            self.store.set_rule(self.name, current.kind, current.value, folder, source)
+            log.info("[%s] Learned (%s): %s -> %s", self.name, source, current.value, folder)
+            self.store.log_event(self.name, db.LEARNED, sender, folder, f'{source}, subject "{current.value.split("|", 1)[1]}"')
+            return True
+        if not default or default == folder or default in (self.blackhole, self.trash):
+            return None
+        text = subjects.pattern(msg.subject)
+        if not text or not self._still_has_mail_from(default, sender):
+            return None  # nothing of theirs is left in the old folder: move the sender
+        same = [r for r in self.store.sender_subject_rules(self.name, sender) if r.folder == folder]
+        if len(same) + 1 >= SUBJECT_FLIP:
+            # Most of this sender's mail goes to the new folder now: move the sender instead.
+            for rule in same:
+                self.store.delete_rule(self.name, rule.kind, rule.value)
+            log.info("[%s] %s now usually goes to %s; replacing its subject rules", self.name, sender, folder)
+            return None
+        value = f"{sender}|{text}"
+        self.store.set_rule(self.name, "sender_subject", value, folder, source)
+        log.info("[%s] Learned (%s): %s with subject like \"%s\" -> %s (others stay in %s)",
+                 self.name, source, sender, text, folder, default)
+        self.store.log_event(self.name, db.LEARNED, sender, folder, f'{source}, subject "{text}"')
+        return True
+
+    def _still_has_mail_from(self, folder: str, sender: str) -> bool:
+        return bool(self.mailbox.fetch_from(folder, sender))
 
     def _unlearn(self, sender: str, later: str, source: str, bootstrap: bool) -> bool:
         """Moving mail into the fallback folder means "no rule": drop the sender's rule."""
@@ -469,8 +537,16 @@ class Sorter:
     def decide(self, msg: Message, text: str = "") -> tuple[str | None, str, str]:
         """Where a new inbox message should go: (folder or None, reason, event action)."""
         inbox = self.account.inbox
+        rule = self.sender_subject_rule(msg.sender, msg.subject)
+        if rule:
+            text = rule.value.split("|", 1)[1]
+            if rule.folder == inbox:
+                return None, f'subject like "{text}"', ""
+            return rule.folder, f'subject like "{text}"', db.TRASHED if rule.folder == self.blackhole else db.MOVED
         rule = self.subject_rule(msg.subject)
         if rule:
+            if rule.folder == inbox:
+                return None, f'subject has "{rule.value}"', ""
             return rule.folder, f'subject has "{rule.value}"', db.MOVED
         rule_folder = self.folder_for(msg.sender)
         if rule_folder and rule_folder != inbox:
@@ -577,6 +653,44 @@ class Sorter:
                     self.store.add_digest_item(self.name, folder, msg.sender, msg.subject, reason)
             report.moved[folder] += len(batch)
         self._commit(inbox, messages)
+
+    def delete_old_mail(self, report: CycleReport, today: dt.date | None = None) -> None:
+        """Delete mail older than each @-folder's delete-after days (to the trash when there is one)."""
+        limits = self.store.folder_delete(self.name)
+        if not limits:
+            return
+        today = today or dt.date.today()
+        trash = self.trash
+        for folder in self.folders + ([self.archive] if self.archive and self.archive not in self.folders else []):
+            days = limits.get(folder)
+            if not days or folder == trash:
+                continue
+            batch = self.mailbox.fetch_before(folder, today - dt.timedelta(days=days))
+            if not batch:
+                continue
+            where = f"to {trash}" if trash else "for good"
+            log.info(
+                "[%s] %s %d message(s) older than %d days from %s %s",
+                self.name, "Would delete" if self.dry_run else "Deleting", len(batch), days, folder, where,
+            )
+            for msg in batch[:ARCHIVE_BATCH_LOG]:
+                when = msg.date.date() if msg.date else "?"
+                log.info("[%s]   %s %s: %s", self.name, when, msg.sender, msg.subject[:60])
+            if self.dry_run:
+                continue
+            uids = [m.uid for m in batch]
+            if trash:
+                self.mailbox.move(folder, uids, trash)
+            else:
+                self.mailbox.delete(folder, uids)
+            for msg in batch:
+                if msg.message_id:
+                    if trash:
+                        self.store.record_filed(self.name, msg.message_id, msg.sender, trash)
+                    else:
+                        self.store.forget_filed(self.name, msg.message_id)
+                self.store.log_event(self.name, db.DELETED, msg.sender, folder, f"older than {days} days")
+            report.deleted += len(batch)
 
     def expire_folders(self, report: CycleReport, today: dt.date | None = None) -> None:
         """Move mail older than each @-folder's expiry into the archive folder."""
@@ -1059,16 +1173,18 @@ class Sorter:
         self.scan_snooze_folders()
         self.wake_snoozed(report)
         self.sort_inbox(report)
+        self.delete_old_mail(report)
         self.expire_folders(report)
         self.expire_blackhole()
         self.update_no_replies()
         self.run_jobs()
         self.maybe_send_digest()
-        if report.learned or report.total_moved or report.moved_back or report.unsubscribed or report.archived:
+        if (report.learned or report.total_moved or report.moved_back or report.unsubscribed
+                or report.archived or report.deleted):
             log.info(
-                "[%s] Cycle: learned %d, moved %d, moved back %d, unsubscribed %d, archived %d",
+                "[%s] Cycle: learned %d, moved %d, moved back %d, unsubscribed %d, archived %d, deleted %d",
                 self.name, report.learned, report.total_moved, report.moved_back,
-                report.unsubscribed, report.archived,
+                report.unsubscribed, report.archived, report.deleted,
             )
         return report
 
