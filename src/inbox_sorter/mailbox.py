@@ -126,6 +126,9 @@ class Mailbox(Protocol):
     def mark_unseen(self, folder: str, uids: list[int]) -> None:
         """Mark messages as unread."""
 
+    def mark_seen(self, folder: str, uids: list[int]) -> None:
+        """Mark messages as read."""
+
     def append(self, folder: str, message: bytes, seen: bool = False) -> None:
         """Add a new message to a folder."""
 
@@ -288,6 +291,11 @@ class ImapMailbox:
         if uids:
             self._select(folder, readonly=False)
             self.client.remove_flags(uids, [b"\\Seen"])
+
+    def mark_seen(self, folder: str, uids: list[int]) -> None:
+        if uids:
+            self._select(folder, readonly=False)
+            self.client.add_flags(uids, [b"\\Seen"])
 
     def append(self, folder: str, message: bytes, seen: bool = False) -> None:
         self.client.append(folder, message, flags=[b"\\Seen"] if seen else [])

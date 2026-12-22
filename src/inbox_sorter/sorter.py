@@ -503,8 +503,15 @@ class Sorter:
                 self._handle_blackhole(folder, user_moved, report)
             self._commit(folder, messages)
 
+    def _mark_read(self, folder: str, messages: list[Message]) -> None:
+        """Black-holed mail is marked as read, so it never shows up as unread."""
+        unread = [m.uid for m in messages if not m.seen]
+        if unread and not self.dry_run:
+            self.mailbox.mark_seen(folder, unread)
+
     def _handle_blackhole(self, folder: str, messages: list[Message], report: CycleReport) -> None:
-        """Unsubscribe from each newly black-holed sender, then trash the messages."""
+        """Mark the messages read, unsubscribe from each newly black-holed sender, then trash them."""
+        self._mark_read(folder, messages)
         if self.account.unsubscribe and self.unsubscriber:
             done: set[str] = set()
             for msg in messages:
@@ -644,6 +651,8 @@ class Sorter:
                 )
             if self.dry_run:
                 continue
+            if folder == self.blackhole:
+                self._mark_read(inbox, [m for m, _, _ in batch])
             self.mailbox.move(inbox, [m.uid for m, _, _ in batch], dest)
             for msg, reason, action in batch:
                 if msg.message_id:
@@ -702,10 +711,11 @@ class Sorter:
             return
         today = today or dt.date.today()
         exempt = self.store.archive_exempt(self.name)
+        deleting = self.store.folder_delete(self.name)
         for folder in self.folders:
             days = expiry.get(folder)
-            if not days:
-                continue
+            if not days or folder in deleting:
+                continue  # a folder either archives or deletes old mail
             cutoff = today - dt.timedelta(days=days)
             batch = [
                 m for m in self.mailbox.fetch_before(folder, cutoff)
@@ -1153,6 +1163,8 @@ class Sorter:
             if self.dry_run:
                 return f"would move {len(messages)} messages from {sender} to {folder} (dry run)"
             dest = self.destination(folder)
+            if folder == self.blackhole:
+                self._mark_read(inbox, messages)
             self.mailbox.move(inbox, [m.uid for m in messages], dest)
             for msg in messages:
                 if msg.message_id:

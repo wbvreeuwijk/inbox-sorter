@@ -95,6 +95,10 @@ class FakeMailbox:
                           f"{self.bodies.get(m.message_id, 'body')}\r\n").encode()
         return out
 
+    def mark_seen(self, folder, uids):
+        for uid in uids:
+            self.folders[folder][uid] = dataclasses.replace(self.folders[folder][uid], seen=True)
+
     def mark_unseen(self, folder, uids):
         for uid in uids:
             self.folders[folder][uid] = dataclasses.replace(self.folders[folder][uid], seen=False)
@@ -885,3 +889,21 @@ def test_delete_after_days_without_trash_deletes_and_honours_dry_run(store):
     sorter.dry_run = False
     sorter.delete_old_mail(CycleReport(), today=dt.date(2026, 12, 20))
     assert not mb.find(NEWS, "old@news.com")
+
+
+def test_black_holed_mail_is_marked_read(store):
+    sorter, mb = make(store, grace=7)
+    sorter.run_cycle()
+    # Filed by a rule.
+    store.set_rule("test", "sender", "spam@ads.com", BLACKHOLE, "manual")
+    uid = mb.deliver("INBOX", "spam@ads.com")
+    mb.folders["INBOX"][uid] = dataclasses.replace(mb.folders["INBOX"][uid], seen=False)
+    sorter.run_cycle()
+    assert [m.seen for m in mb.find(BLACKHOLE, "spam@ads.com")] == [True]
+    # Moved there by the user.
+    uid = mb.deliver("INBOX", "junk@other.com")
+    mb.folders["INBOX"][uid] = dataclasses.replace(mb.folders["INBOX"][uid], seen=False)
+    sorter.run_cycle()
+    mb.user_move("INBOX", uid, BLACKHOLE)
+    sorter.run_cycle()
+    assert [m.seen for m in mb.find(BLACKHOLE, "junk@other.com")] == [True]

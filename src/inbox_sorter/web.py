@@ -343,11 +343,13 @@ def create_app(config: Config, store: Store) -> Flask:
         expiry, delete = store.folder_expiry(account), store.folder_delete(account)
         archive_folder = store.get_archive_folder(account)
         rows = [
-            {"folder": f, "days": expiry.get(f), "delete": delete.get(f), "can_archive": True}
+            {"folder": f, "action": "delete" if f in delete else "archive" if f in expiry else "keep",
+             "days": delete.get(f) or expiry.get(f), "can_archive": True}
             for f in folders if f != inbox
         ]
         if archive_folder:
-            rows.append({"folder": archive_folder, "days": None, "delete": delete.get(archive_folder), "can_archive": False})
+            rows.append({"folder": archive_folder, "action": "delete" if archive_folder in delete else "keep",
+                         "days": delete.get(archive_folder), "can_archive": False})
         return render_template(
             "archive.html", account=account, rows=rows,
             archive=archive_folder, archive_name=ARCHIVE_NAME,
@@ -369,30 +371,34 @@ def create_app(config: Config, store: Store) -> Flask:
         archive_folder = store.get_archive_folder(account)
         folder = request.form.get("folder", "")
         can_archive = folder in folders and folder != acct(account).inbox
+        back = redirect(url_for("archive", account=account))
         if not can_archive and not (archive_folder and folder == archive_folder):
             flash(f"{folder} can't expire: only @-folders can.", "error")
-            return redirect(url_for("archive", account=account))
-        try:
-            days = _days(request.form.get("days")) if can_archive else None
-            delete = _days(request.form.get("delete"))
-        except ValueError:
-            flash("Enter a number of days between 1 and 36500, or leave it empty for never.", "error")
-            return redirect(url_for("archive", account=account))
+            return back
+        action = request.form.get("action", "keep")
+        if action not in ("keep", "archive", "delete") or (action == "archive" and not can_archive):
+            flash("Pick keep, move to the archive or delete.", "error")
+            return back
+        days = None
+        if action != "keep":
+            try:
+                days = _days(request.form.get("days"))
+            except ValueError:
+                days = None
+            if days is None:
+                flash("Enter a number of days between 1 and 36500.", "error")
+                return back
+        # A folder either archives or deletes old mail, never both.
         if can_archive:
-            store.set_folder_expiry(account, folder, days)
-        store.set_folder_delete(account, folder, delete)
-        parts = []
-        if days:
-            parts.append(f"move to the archive after {days} days")
-        if delete:
-            parts.append(f"be deleted after {delete} days")
-        if days and delete and delete <= days:
-            flash(f"Mail in {folder} will be deleted after {delete} days, before it would be archived.", "ok")
-        elif parts:
-            flash(f"Mail in {folder} will " + " and ".join(parts) + ".", "ok")
+            store.set_folder_expiry(account, folder, days if action == "archive" else None)
+        store.set_folder_delete(account, folder, days if action == "delete" else None)
+        if action == "archive":
+            flash(f"Mail in {folder} older than {days} days will move to the archive.", "ok")
+        elif action == "delete":
+            flash(f"Mail in {folder} older than {days} days will be deleted.", "ok")
         else:
             flash(f"Mail in {folder} stays there forever.", "ok")
-        return redirect(url_for("archive", account=account))
+        return back
 
     @app.post("/settings/unknown")
     def unknown_post():

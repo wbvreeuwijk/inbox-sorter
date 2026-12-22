@@ -95,15 +95,15 @@ def test_expiry_settings(setup):
     client, store = setup
     page = client.get("/archive", headers=AUTH)
     assert b"@SaneLater" in page.data and b"no <code>@SaneArchive</code> folder" in page.data
-    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "days": "30"})
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "action": "archive", "days": "30"})
     assert store.folder_expiry("me") == {"@SaneLater": 30}
-    r = client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "days": "abc"})
+    r = client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "action": "archive", "days": "abc"})
     assert b"between 1 and 36500" in client.get(r.headers["Location"]).data
-    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "days": ""})
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "action": "keep", "days": "30"})
     assert store.folder_expiry("me") == {}
     # The inbox and unknown folders can't expire.
-    client.post("/archive", headers=POST, data={"account": "me", "folder": "INBOX", "days": "5"})
-    client.post("/archive", headers=POST, data={"account": "me", "folder": "Elsewhere", "days": "5"})
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "INBOX", "action": "archive", "days": "5"})
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "Elsewhere", "action": "archive", "days": "5"})
     assert store.folder_expiry("me") == {}
 
 
@@ -247,17 +247,20 @@ def test_favicon_is_served_without_login(tmp_path):
 
 def test_delete_after_days_and_sender_subject_rules(setup):
     client, store = setup
-    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "days": "30", "delete": "365"})
-    assert store.folder_expiry("me") == {"@SaneLater": 30}
-    assert store.folder_delete("me") == {"@SaneLater": 365}
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "action": "archive", "days": "30"})
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "action": "delete", "days": "365"})
+    # Archive or delete, never both.
+    assert store.folder_expiry("me") == {} and store.folder_delete("me") == {"@SaneLater": 365}
     page = client.get("/archive", headers=AUTH).data
     assert b"delete after 365 days" in page and b"Archive &amp; delete" in page
-    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "days": "", "delete": ""})
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneLater", "action": "keep"})
     assert store.folder_delete("me") == {} and store.folder_expiry("me") == {}
-    # The archive folder itself can only get a delete-after.
+    # The archive folder itself can only delete.
     store.set_account_folders("me", ["INBOX", "@SaneLater"], None, "@SaneArchive")
-    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneArchive", "days": "5", "delete": "400"})
-    assert store.folder_delete("me") == {"@SaneArchive": 400} and store.folder_expiry("me") == {}
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneArchive", "action": "archive", "days": "5"})
+    assert store.folder_expiry("me") == {} and store.folder_delete("me") == {}
+    client.post("/archive", headers=POST, data={"account": "me", "folder": "@SaneArchive", "action": "delete", "days": "400"})
+    assert store.folder_delete("me") == {"@SaneArchive": 400}
 
     client.post("/rules", headers=POST, data={"account": "me", "action": "add", "kind": "sender_subject",
                                               "value": "Shop@Example.com | Invoice", "folder": "@SaneLater"})
