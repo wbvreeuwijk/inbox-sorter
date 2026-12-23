@@ -745,15 +745,17 @@ def create_app(config: Config, store: Store) -> Flask:
         account = current_account()
         opts = attach.options(account)
         app_creds = attach.app()
+        eff = attach.effective_app()
         example = attach_mod.folder_path(opts.root, opts.levels, "news@shop.example", "RE: Your invoice 2026-117",
                                          dt.datetime(2026, 12, 23))
         return render_template(
             "attachments.html", account=account, opts=opts, levels=attach_mod.LEVELS, providers=cloud.PROVIDERS,
             connected={p: attach.connected(account, p) for p in cloud.PROVIDERS},
-            configured={cloud.GOOGLE: bool(app_creds.get("google_client_id")),
-                        cloud.ONEDRIVE: bool(app_creds.get("onedrive_client_id"))},
+            browser_ready={p: cloud.browser_sign_in_ready(p, eff) for p in cloud.PROVIDERS},
+            device_ready={p: cloud.device_sign_in_ready(p, eff) for p in cloud.PROVIDERS},
+            builtin={p: cloud.browser_sign_in_ready(p, cloud.effective_app({})) for p in cloud.PROVIDERS},
             app_creds={k: v for k, v in app_creds.items() if "secret" not in k},
-            has_google_secret=bool(app_creds.get("google_client_secret")),
+            has_secret={k: bool(app_creds.get(k)) for k in ("google_client_secret", "google_web_client_secret")},
             pending=attach.pending(account), example="/".join(example),
             uploads=store.recent_attachments(account),
         )
@@ -790,11 +792,11 @@ def create_app(config: Config, store: Store) -> Flask:
         if not is_admin():
             abort(403)
         current = attach.app()
-        new = {k: (request.form.get(k) or "").strip() for k in ("google_client_id", "onedrive_client_id", "onedrive_tenant")}
-        secret = (request.form.get("google_client_secret") or "").strip()
-        new["google_client_secret"] = secret or current.get("google_client_secret", "")
-        if request.form.get("clear_google_secret"):
-            new["google_client_secret"] = ""
+        new = {k: (request.form.get(k) or "").strip() for k in (
+            "google_client_id", "google_web_client_id", "onedrive_client_id", "onedrive_tenant", "relay_url")}
+        for key in ("google_client_secret", "google_web_client_secret"):
+            secret = (request.form.get(key) or "").strip()
+            new[key] = secret or current.get(key, "")
         attach.save_app(new)
         flash("Cloud app settings saved.", "ok")
         return redirect(url_for("attachments_page", account=current_account()))
@@ -805,12 +807,45 @@ def create_app(config: Config, store: Store) -> Flask:
         provider = request.form.get("provider", "")
         if provider not in cloud.PROVIDERS:
             abort(400)
+        app_creds = attach.effective_app()
+        if request.form.get("mode") != "code" and cloud.browser_sign_in_ready(provider, app_creds):
+            verifier, challenge = cloud.pkce()
+            nonce = secrets.token_urlsafe(16)
+            session["oauth"] = {"provider": provider, "verifier": verifier, "nonce": nonce, "account": account}
+            state = cloud.encode_state(url_for("attachments_callback", _external=True), nonce)
+            return redirect(cloud.authorize_url(provider, app_creds, state, challenge))
         try:
-            flow = cloud.start_sign_in(provider, attach.app())
+            flow = cloud.start_sign_in(provider, app_creds)
         except cloud.CloudError as exc:
             flash(f"Could not start the {cloud.PROVIDERS[provider]} sign-in: {exc}", "error")
             return redirect(url_for("attachments_page", account=account))
         attach.set_pending(account, flow)
+        return redirect(url_for("attachments_page", account=account))
+
+    @app.get("/attachments/oauth/callback")
+    def attachments_callback():
+        pending = session.pop("oauth", None)
+        state = cloud.decode_state(request.args.get("state", ""))
+        if not pending or state.get("n") != pending.get("nonce"):
+            flash("That sign-in didn't come from this page. Click Connect again.", "error")
+            return redirect(url_for("attachments_page"))
+        account, provider = pending["account"], pending["provider"]
+        if account not in my_accounts():
+            abort(403)
+        name = cloud.PROVIDERS[provider]
+        if request.args.get("error"):
+            flash(f"{name} sign-in was cancelled: {request.args.get('error_description') or request.args['error']}", "error")
+            return redirect(url_for("attachments_page", account=account))
+        try:
+            tokens = cloud.exchange_code(provider, attach.effective_app(), request.args.get("code", ""), pending["verifier"])
+        except cloud.CloudError as exc:
+            flash(f"{name} sign-in failed: {exc}", "error")
+            return redirect(url_for("attachments_page", account=account))
+        attach.save_tokens(account, provider, tokens)
+        opts = attach.options(account)
+        opts.provider = provider
+        attach.save_options(account, opts)
+        flash(f"{name} is connected.", "ok")
         return redirect(url_for("attachments_page", account=account))
 
     @app.get("/attachments/poll")
@@ -823,7 +858,7 @@ def create_app(config: Config, store: Store) -> Flask:
             attach.set_pending(account, None)
             return {"state": "error", "message": "The code expired. Start again."}
         try:
-            tokens = cloud.finish_sign_in(flow["provider"], attach.app(), flow["device_code"])
+            tokens = cloud.finish_sign_in(flow["provider"], attach.effective_app(), flow["device_code"])
         except cloud.Pending:
             return {"state": "waiting"}
         except cloud.CloudError as exc:

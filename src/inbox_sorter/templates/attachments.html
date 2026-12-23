@@ -73,7 +73,7 @@
       <td><strong>{{ name }}</strong></td>
       <td data-label="Status">
         {% if connected[key] %}<span class="pill ok">connected</span>
-        {% elif not configured[key] %}<span class="pill">needs an app ID{{ ' (see below)' if is_admin else ' (ask the admin)' }}</span>
+        {% elif not browser_ready[key] and not device_ready[key] %}<span class="pill">not available yet{{ ' (see Cloud apps below)' if is_admin else ' (ask the admin)' }}</span>
         {% else %}<span class="pill">not connected</span>{% endif %}
       </td>
       <td class="stack-row">
@@ -82,15 +82,22 @@
           <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="provider" value="{{ key }}">
           <button class="link">Disconnect</button></form>
         {% endif %}
-        {% if configured[key] %}
+        {% if browser_ready[key] or device_ready[key] %}
         <form method="post" action="{{ url_for('attachments_connect') }}" class="inline"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
           <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="provider" value="{{ key }}">
-          <button class="{{ '' if connected[key] else 'tonal' }}">{{ 'Connect again' if connected[key] else 'Connect' }}</button></form>
+          <input type="hidden" name="mode" value="{{ 'browser' if browser_ready[key] else 'code' }}">
+          <button class="{{ '' if connected[key] else 'primary' }}">{{ 'Connect again' if connected[key] else 'Connect ' ~ name }}</button></form>
+        {% endif %}
+        {% if browser_ready[key] and device_ready[key] %}
+        <form method="post" action="{{ url_for('attachments_connect') }}" class="inline"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+          <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="provider" value="{{ key }}">
+          <input type="hidden" name="mode" value="code"><button class="link" style="color:var(--md-primary)">Use a code instead</button></form>
         {% endif %}
       </td>
     </tr>
     {% endfor %}
   </table>
+  <p class="muted" style="margin:8px 0 0">Connect opens the Google or Microsoft sign-in page; after you approve, you come straight back here.</p>
 </div>
 
 {% if uploads %}
@@ -118,41 +125,48 @@
 {% if is_admin %}
 <div class="card">
   <h2>Cloud apps (admin)</h2>
-  <p class="muted" style="margin-top:0">Google and Microsoft only let an app use Drive or OneDrive once it is registered. You register your own free app once;
-    after that everyone on this Pi can connect their own Drive or OneDrive with a sign-in code. Nothing goes through anyone else's server.</p>
-  <details>
-    <summary>How to get a Google client ID</summary>
-    <ol style="margin:0;padding-left:20px">
-      <li>Go to <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">console.cloud.google.com</a> and create a project.</li>
-      <li>Under APIs &amp; Services → Library, enable the <strong>Google Drive API</strong>.</li>
-      <li>Under OAuth consent screen (Google Auth Platform), choose External, fill in the app name and your email, and add the scope <code>…/auth/drive.file</code>.
-        Then publish the app (In production). In Testing mode Google signs you out every 7 days.</li>
-      <li>Under Credentials (Clients), create an OAuth client ID of type <strong>TVs and Limited Input devices</strong>.</li>
-      <li>Copy the client ID and client secret here.</li>
-    </ol>
-    <p class="muted" style="margin:0">The sorter only asks for <code>drive.file</code>: it can see the files it saved itself, nothing else in your Drive.
-      Google shows an "unverified app" warning at sign-in because the app is yours and not reviewed; choose Advanced → continue.</p>
+  {% if builtin.google and builtin.onedrive %}
+  <p class="muted" style="margin-top:0">inbox-sorter comes with its own registered Google and Microsoft apps, so there is nothing to set up here.
+    Only fill this in if you'd rather use apps you registered yourself.</p>
+  {% else %}
+  <p class="muted" style="margin-top:0">This build has no built-in Google or Microsoft app{{ ' for ' ~ ('OneDrive' if builtin.google else 'Google Drive') if builtin.google or builtin.onedrive else '' }}.
+    Register your own once below; after that everyone on this Pi can connect with a click.</p>
+  {% endif %}
+  <details {{ 'open' if not (builtin.google and builtin.onedrive) and not app_creds }}>
+    <summary>Use your own apps</summary>
+    <p class="muted" style="margin:0">Sign-in comes back through <code>{{ app_creds.get('relay_url') or 'https://wbvreeuwijk.github.io/inbox-sorter/oauth/' }}</code>,
+      a static page that passes the sign-in to the Pi that started it. Register that address as the redirect URI.</p>
+    <details>
+      <summary>Google</summary>
+      <ol style="margin:0;padding-left:20px">
+        <li>At <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">console.cloud.google.com</a>, create a project and enable the <strong>Google Drive API</strong>.</li>
+        <li>Set up the OAuth consent screen (External), add the scope <code>…/auth/drive.file</code>, and publish it (In production; in Testing, sign-ins expire after 7 days).</li>
+        <li>Create an OAuth client of type <strong>Web application</strong> with the redirect URI above. Copy its client ID and secret into the first two fields.</li>
+        <li>Optional, for "Use a code instead": also create a client of type <strong>TVs and Limited Input devices</strong> and copy it into the next two fields.</li>
+      </ol>
+    </details>
+    <details>
+      <summary>Microsoft</summary>
+      <ol style="margin:0;padding-left:20px">
+        <li>At <a href="https://entra.microsoft.com/" target="_blank" rel="noopener">entra.microsoft.com</a> → App registrations → New registration, for personal Microsoft accounts (or any account).</li>
+        <li>Add a platform <strong>Mobile and desktop applications</strong> with the redirect URI above, and set <strong>Allow public client flows</strong> to Yes.</li>
+        <li>Add the Microsoft Graph delegated permission <strong>Files.ReadWrite</strong>, and copy the Application (client) ID below.</li>
+      </ol>
+    </details>
+    <form method="post" action="{{ url_for('attachments_app') }}" class="stack"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+      <input type="hidden" name="account" value="{{ account }}">
+      <label>Google client ID (Web application)<input name="google_web_client_id" value="{{ app_creds.get('google_web_client_id', '') }}" autocomplete="off"></label>
+      <label>Google client secret (Web application)<input name="google_web_client_secret" type="password" autocomplete="off"
+        placeholder="{{ 'saved; leave empty to keep it' if has_secret.google_web_client_secret else '' }}"></label>
+      <label>Google client ID (TVs and Limited Input, optional)<input name="google_client_id" value="{{ app_creds.get('google_client_id', '') }}" autocomplete="off"></label>
+      <label>Google client secret (TVs and Limited Input)<input name="google_client_secret" type="password" autocomplete="off"
+        placeholder="{{ 'saved; leave empty to keep it' if has_secret.google_client_secret else '' }}"></label>
+      <label>Microsoft application (client) ID<input name="onedrive_client_id" value="{{ app_creds.get('onedrive_client_id', '') }}" autocomplete="off"></label>
+      <label>Microsoft tenant<input name="onedrive_tenant" value="{{ app_creds.get('onedrive_tenant', '') }}" placeholder="consumers (personal) or common (also work)"></label>
+      <label>Sign-in return page<input name="relay_url" value="{{ app_creds.get('relay_url', '') }}" placeholder="https://wbvreeuwijk.github.io/inbox-sorter/oauth/"></label>
+      <button class="primary">Save app settings</button>
+    </form>
   </details>
-  <details style="margin-top:8px">
-    <summary>How to get a Microsoft application ID</summary>
-    <ol style="margin:0;padding-left:20px">
-      <li>Go to <a href="https://entra.microsoft.com/" target="_blank" rel="noopener">entra.microsoft.com</a> → App registrations → New registration
-        (with your personal Microsoft account; you may be asked to create a free directory first).</li>
-      <li>Choose <strong>Personal Microsoft accounts only</strong> (or "any organizational directory and personal accounts" for work OneDrive too). No redirect URI is needed.</li>
-      <li>Under Authentication, set <strong>Allow public client flows</strong> to Yes.</li>
-      <li>Under API permissions, add Microsoft Graph → Delegated → <strong>Files.ReadWrite</strong>.</li>
-      <li>Copy the Application (client) ID here. Tenant: <code>consumers</code> for personal OneDrive, <code>common</code> if work accounts should work too.</li>
-    </ol>
-  </details>
-  <form method="post" action="{{ url_for('attachments_app') }}" class="stack" style="margin-top:16px"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
-    <input type="hidden" name="account" value="{{ account }}">
-    <label>Google client ID<input name="google_client_id" value="{{ app_creds.get('google_client_id', '') }}" autocomplete="off"></label>
-    <label>Google client secret<input name="google_client_secret" type="password" autocomplete="off"
-      placeholder="{{ 'saved; leave empty to keep it' if has_google_secret else '' }}"></label>
-    <label>Microsoft application (client) ID<input name="onedrive_client_id" value="{{ app_creds.get('onedrive_client_id', '') }}" autocomplete="off"></label>
-    <label>Microsoft tenant<input name="onedrive_tenant" value="{{ app_creds.get('onedrive_tenant', '') }}" placeholder="consumers"></label>
-    <button class="primary">Save app settings</button>
-  </form>
 </div>
 {% endif %}
 {% endblock %}

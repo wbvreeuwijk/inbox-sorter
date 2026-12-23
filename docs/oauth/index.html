@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Returning to inbox-sorter…</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f8f9ff; color: #191c20;
+         font: 14px/20px Roboto, "Segoe UI", system-ui, sans-serif; }
+  @media (prefers-color-scheme: dark) { body { background: #111418; color: #e1e2e8; } .card { background: #1d2024 !important; } }
+  .card { max-width: 420px; margin: 16px; padding: 24px; border-radius: 28px; background: #eceef4; }
+  h1 { font: 400 22px/28px inherit; margin: 0 0 12px; }
+  a { color: #0061a4; } @media (prefers-color-scheme: dark) { a { color: #9ecaff; } }
+  .muted { opacity: .75; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1 id="title">Returning to inbox-sorter…</h1>
+  <p id="text" class="muted">This page passes your Google or Microsoft sign-in back to the inbox-sorter that asked for it. It stores nothing.</p>
+  <p id="link"></p>
+</div>
+<script>
+// Google and Microsoft only send a sign-in back to an https address, and an
+// inbox-sorter usually runs at http://<pi>:8000. So they send it here, and this
+// page forwards the one-time code to the inbox-sorter named in the "state".
+// The code is useless without the secret check value (PKCE) that only that
+// inbox-sorter holds. Only addresses ending in /attachments/oauth/callback are accepted.
+(function () {
+  var params = new URLSearchParams(location.search);
+  var title = document.getElementById('title'), text = document.getElementById('text'), link = document.getElementById('link');
+  function fail(msg) { title.textContent = 'Sign-in could not be completed'; text.textContent = msg; }
+  var state = params.get('state') || '';
+  var target;
+  try {
+    var json = atob(state.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((state.length + 3) % 4));
+    target = new URL(JSON.parse(json).r);
+  } catch (e) { return fail('This page was opened without a sign-in to pass on. Start again from the Attachments page of your inbox-sorter.'); }
+  if (!/^https?:$/.test(target.protocol) || target.username || target.password ||
+      !/\/attachments\/oauth\/callback$/.test(target.pathname)) {
+    return fail('The sign-in names an address that is not an inbox-sorter. Nothing was passed on.');
+  }
+  var out = new URLSearchParams();
+  ['code', 'state', 'error', 'error_description'].forEach(function (k) { if (params.has(k)) out.set(k, params.get(k)); });
+  target.search = out.toString();
+  target.hash = '';
+  var a = document.createElement('a');
+  a.href = target.toString(); a.textContent = 'Continue to ' + target.host;
+  link.appendChild(a);
+  history.replaceState(null, '', location.pathname);  // drop the code from this page's history entry
+  location.replace(target.toString());
+})();
+</script>
+</body>
+</html>

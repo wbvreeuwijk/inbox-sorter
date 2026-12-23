@@ -10,8 +10,12 @@ files and folders it created itself.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import logging
+import os
+import secrets
 import time
 import urllib.error
 import urllib.parse
@@ -36,6 +40,99 @@ GRAPH = "https://graph.microsoft.com/v1.0"
 MS_CHUNK = 320 * 1024 * 10  # upload sessions want multiples of 320 KiB
 
 TIMEOUT = 120
+
+GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth"
+
+# The project's own registered apps, so nobody has to register one. A small
+# static page (docs/oauth/index.html, on GitHub Pages) receives the sign-in and
+# hands it back to the Pi that started it, because Google and Microsoft only
+# return to https addresses, never to http://pi:8000. Environment variables or
+# the admin's own app IDs on the Attachments page take precedence.
+BUILTIN_APP = {
+    "google_web_client_id": "",
+    "google_web_client_secret": "",
+    "onedrive_client_id": "",
+    "relay_url": "https://wbvreeuwijk.github.io/inbox-sorter/oauth/",
+}
+ENV = {
+    "google_web_client_id": "INBOX_SORTER_GOOGLE_CLIENT_ID",
+    "google_web_client_secret": "INBOX_SORTER_GOOGLE_CLIENT_SECRET",
+    "onedrive_client_id": "INBOX_SORTER_ONEDRIVE_CLIENT_ID",
+    "relay_url": "INBOX_SORTER_OAUTH_RELAY",
+}
+
+
+def effective_app(own: dict) -> dict:
+    """The admin's own app settings, filled in with the environment and the built-in apps."""
+    app = dict(BUILTIN_APP)
+    for key, var in ENV.items():
+        if os.environ.get(var):
+            app[key] = os.environ[var]
+    app.update({k: v for k, v in own.items() if v})
+    return app
+
+
+def browser_sign_in_ready(provider: str, app: dict) -> bool:
+    if not app.get("relay_url"):
+        return False
+    if provider == GOOGLE:
+        return bool(app.get("google_web_client_id") and app.get("google_web_client_secret"))
+    return bool(app.get("onedrive_client_id"))
+
+
+def device_sign_in_ready(provider: str, app: dict) -> bool:
+    return bool(app.get("google_client_id") if provider == GOOGLE else app.get("onedrive_client_id"))
+
+
+def pkce() -> tuple[str, str]:
+    verifier = secrets.token_urlsafe(64)[:96]
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    return verifier, challenge
+
+
+def encode_state(return_url: str, nonce: str) -> str:
+    raw = json.dumps({"r": return_url, "n": nonce}, separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+def decode_state(state: str) -> dict:
+    try:
+        pad = "=" * (-len(state) % 4)
+        return json.loads(base64.urlsafe_b64decode(state + pad))
+    except (ValueError, TypeError):
+        return {}
+
+
+def authorize_url(provider: str, app: dict, state: str, challenge: str) -> str:
+    """Where the browser goes to sign in; it comes back through the relay page."""
+    params = {
+        "response_type": "code", "redirect_uri": app["relay_url"], "state": state,
+        "code_challenge": challenge, "code_challenge_method": "S256",
+    }
+    if provider == GOOGLE:
+        params.update(client_id=app["google_web_client_id"], scope=GOOGLE_SCOPE,
+                      access_type="offline", prompt="consent", include_granted_scopes="true")
+        return GOOGLE_AUTH + "?" + urllib.parse.urlencode(params)
+    params.update(client_id=app["onedrive_client_id"], scope=MS_SCOPE, response_mode="query")
+    tenant = app.get("onedrive_tenant") or "consumers"
+    return MS_LOGIN.format(tenant=tenant, what="authorize") + "?" + urllib.parse.urlencode(params)
+
+
+def exchange_code(provider: str, app: dict, code: str, verifier: str) -> dict:
+    data = {"grant_type": "authorization_code", "code": code, "redirect_uri": app["relay_url"], "code_verifier": verifier}
+    if provider == GOOGLE:
+        data.update(client_id=app["google_web_client_id"], client_secret=app["google_web_client_secret"])
+        status, _, raw = _http("POST", GOOGLE_TOKEN, data, form=True)
+    else:
+        data.update(client_id=app["onedrive_client_id"], scope=MS_SCOPE)
+        url = MS_LOGIN.format(tenant=app.get("onedrive_tenant") or "consumers", what="token")
+        status, _, raw = _http("POST", url, data, form=True)
+    payload = _json(raw)
+    if status != 200 or not payload.get("access_token"):
+        raise CloudError(_error(status, payload))
+    tokens = _tokens(payload)
+    tokens["flow"] = "browser"
+    return tokens
 
 
 class CloudError(Exception):
@@ -133,19 +230,24 @@ def finish_sign_in(provider: str, app: dict, device_code: str) -> dict:
 
 
 def _tokens(payload: dict, old: dict | None = None) -> dict:
-    return {
+    tokens = {
         "access_token": payload["access_token"],
         "refresh_token": payload.get("refresh_token") or (old or {}).get("refresh_token", ""),
         "expires_at": time.time() + int(payload.get("expires_in", 3600)) - 60,
     }
+    if old and old.get("flow"):
+        tokens["flow"] = old["flow"]
+    return tokens
 
 
 def refresh(provider: str, app: dict, tokens: dict) -> dict:
     if not tokens.get("refresh_token"):
         raise CloudError("Not signed in")
     if provider == GOOGLE:
+        web = tokens.get("flow") == "browser"
         status, _, raw = _http("POST", GOOGLE_TOKEN, {
-            "client_id": app.get("google_client_id", ""), "client_secret": app.get("google_client_secret", ""),
+            "client_id": app.get("google_web_client_id" if web else "google_client_id", ""),
+            "client_secret": app.get("google_web_client_secret" if web else "google_client_secret", ""),
             "refresh_token": tokens["refresh_token"], "grant_type": "refresh_token"}, form=True)
     else:
         url = MS_LOGIN.format(tenant=app.get("onedrive_tenant") or "consumers", what="token")

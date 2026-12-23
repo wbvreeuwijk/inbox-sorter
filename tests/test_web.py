@@ -316,7 +316,7 @@ def test_attachments_page_and_sign_in(setup, monkeypatch):
     client, store = setup
     from inbox_sorter import cloud
     page = client.get("/attachments?account=me").data
-    assert b"Save large attachments" in page and b"Cloud apps (admin)" in page and b"needs an app ID" in page
+    assert b"Save large attachments" in page and b"Cloud apps (admin)" in page and b"not available yet" in page
     client.post("/attachments/app", headers=POST, data={"account": "me", "google_client_id": "cid", "google_client_secret": "S3CRETVALUE"})
     client.post("/attachments/app", headers=POST, data={"account": "me", "google_client_id": "cid", "google_client_secret": ""})
     page = client.get("/attachments?account=me").data
@@ -347,3 +347,38 @@ def test_attachments_page_and_sign_in(setup, monkeypatch):
     assert "refresh_token" not in store.get_setting("me", "cloud_tokens_google")
     client.post("/attachments/disconnect", headers=POST, data={"account": "me", "provider": "google"})
     assert '"enabled": false' in store.get_setting("me", "attachments")
+
+
+def test_attachments_browser_sign_in(setup, monkeypatch):
+    client, store = setup
+    from urllib.parse import parse_qs, urlsplit
+    from inbox_sorter import cloud
+    client.post("/attachments/app", headers=POST, data={"account": "me", "google_web_client_id": "web-id",
+                                                        "google_web_client_secret": "web-secret"})
+    page = client.get("/attachments?account=me").data
+    assert b"Connect Google Drive" in page
+    r = client.post("/attachments/connect", headers=POST, data={"account": "me", "provider": "google", "mode": "browser"})
+    url = urlsplit(r.headers["Location"])
+    q = {k: v[0] for k, v in parse_qs(url.query).items()}
+    assert url.netloc == "accounts.google.com" and q["client_id"] == "web-id"
+    assert q["redirect_uri"] == "https://wbvreeuwijk.github.io/inbox-sorter/oauth/"
+    assert q["code_challenge_method"] == "S256" and q["scope"].endswith("drive.file")
+    state = cloud.decode_state(q["state"])
+    assert state["r"] == "http://localhost/attachments/oauth/callback"
+
+    seen = {}
+    def exchange(provider, app, code, verifier):
+        seen.update(provider=provider, code=code, secret=app["google_web_client_secret"], verifier=verifier)
+        return {"access_token": "a", "refresh_token": "r", "expires_at": 1, "flow": "browser"}
+    monkeypatch.setattr(cloud, "exchange_code", exchange)
+    # A forged state is refused.
+    bad = cloud.encode_state(state["r"], "other")
+    r = client.get(f"/attachments/oauth/callback?code=C&state={bad}")
+    assert b"come from this page" in client.get(r.headers["Location"]).data and not seen
+    client.post("/attachments/connect", headers=POST, data={"account": "me", "provider": "google", "mode": "browser"})
+    with client.session_transaction() as sess:
+        nonce = sess["oauth"]["nonce"]
+    r = client.get(f"/attachments/oauth/callback?code=C&state={cloud.encode_state(state['r'], nonce)}")
+    assert seen["code"] == "C" and seen["secret"] == "web-secret" and len(seen["verifier"]) >= 43
+    assert b"Google Drive is connected" in client.get(r.headers["Location"]).data
+    assert store.get_setting("me", "cloud_tokens_google")

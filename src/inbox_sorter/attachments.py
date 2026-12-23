@@ -164,6 +164,9 @@ class Settings:
         except (secretbox.SecretError, ValueError):
             return {}
 
+    def effective_app(self) -> dict:
+        return cloud.effective_app(self.app())
+
     def save_app(self, app: dict) -> None:
         self.store.set_setting(APP_ACCOUNT, "cloud_app", secretbox.encrypt(self.key, json.dumps(app)))
 
@@ -197,7 +200,7 @@ class Settings:
             raise cloud.CloudError(f"{cloud.PROVIDERS[provider]} is not connected")
         cache_raw = self.store.get_setting(account, f"cloud_folders_{provider}")
         cache = json.loads(cache_raw) if cache_raw else {}
-        drive = cloud.client(provider, self.app(), tokens, lambda t: self.save_tokens(account, provider, t), cache)
+        drive = cloud.client(provider, self.effective_app(), tokens, lambda t: self.save_tokens(account, provider, t), cache)
         drive.save_cache = lambda: self.store.set_setting(  # type: ignore[attr-defined]
             account, f"cloud_folders_{provider}", json.dumps(dict(list(drive.folders.items())[-2000:])))
         return drive
