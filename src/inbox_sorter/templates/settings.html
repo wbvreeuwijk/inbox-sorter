@@ -16,7 +16,7 @@
           </select>
           {% elif r.s.kind == 'bool' %}
           <input type="hidden" name="{{ r.s.key }}" value="0">
-          <input type="checkbox" id="s-{{ r.s.key }}" name="{{ r.s.key }}" value="1" {{ 'checked' if r.value }}>
+          <input type="checkbox" class="switch" id="s-{{ r.s.key }}" name="{{ r.s.key }}" value="1" {{ 'checked' if r.value }}>
           {% else %}
           <input type="number" id="s-{{ r.s.key }}" name="{{ r.s.key }}" value="{{ r.value }}" min="{{ r.s.minimum }}" max="{{ r.s.maximum }}" style="width:90px">
           {% endif %}

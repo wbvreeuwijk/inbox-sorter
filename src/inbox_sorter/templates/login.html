@@ -8,13 +8,14 @@
   <link rel="icon" href="{{ url_for('static', filename='favicon.ico') }}" sizes="16x16 32x32 48x48">
   <link rel="apple-touch-icon" href="{{ url_for('static', filename='apple-touch-icon.png') }}">
   <link rel="manifest" href="{{ url_for('static', filename='manifest.webmanifest') }}">
-  <meta name="theme-color" content="#257de0">
+  <meta name="theme-color" content="#f8f9ff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#111418" media="(prefers-color-scheme: dark)">
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
 </head>
 <body>
 <main class="login">
   <form method="post" action="{{ url_for('login') }}" class="card">
-    <h1>inbox-sorter</h1>
+    <h1><img src="{{ url_for('static', filename='favicon.svg') }}" alt="" width="32" height="32">inbox-sorter</h1>
     {% if error %}<div class="flash error">{{ error }}</div>{% endif %}
     <input type="hidden" name="next" value="{{ next }}">
     <label>Username<input name="username" value="{{ username }}" autocomplete="username" required></label>

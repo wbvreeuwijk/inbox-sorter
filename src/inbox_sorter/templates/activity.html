@@ -19,7 +19,7 @@
     </select>
     <input name="q" value="{{ q }}" placeholder="Search the log" aria-label="Search the log">
     <button>Filter</button>
-    <label class="check"><input type="checkbox" id="live" checked> Live</label>
+    <label class="check"><input type="checkbox" class="switch" id="live" checked> Live</label>
     <span class="muted grow-right" id="logcount">{{ lines|length }} line{{ '' if lines|length == 1 else 's' }}</span>
   </form>
   <div class="logbox" id="logbox" tabindex="0" aria-label="Sorter log" role="log">{% for l in lines %}<div class="logline lvl-{{ l.level|lower }}" data-id="{{ l.id }}"><span class="ts">{{ l.when }}</span> <span class="lvl">{{ l.level }}</span>{% if l.account == '' %} <span class="sys">system</span>{% endif %} <span class="msg">{{ l.message }}</span></div>{% else %}<div class="muted" id="logempty">Nothing logged yet. Lines appear here a few seconds after the sorter writes them.</div>{% endfor %}</div>
