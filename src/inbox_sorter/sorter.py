@@ -146,6 +146,7 @@ class Sorter:
         self._sent_checked = False
         self._trash: str | None = None
         self._trash_checked = False
+        self._refile: dict[str, str] = {}  # sender -> folder they were just trained into
         self._warned: set[str] = set()
         self.own_address = account.username.lower() if "@" in account.username else ""
         self.own_addresses = {a for a in [self.own_address, *account.addresses] if a}
@@ -338,12 +339,16 @@ class Sorter:
             if existing:
                 self.store.delete_rule(self.name, "sender", sender)
                 log.info("[%s] Learned (%s): %s -> %s (domain rule)", self.name, source, sender, folder)
+                if source == "trained":
+                    self._refile[sender] = folder
                 return True
             return False
         changed = self.store.set_rule(self.name, "sender", sender, folder, source)
         if changed:
             log.info("[%s] Learned (%s): %s -> %s", self.name, source, sender, folder)
             self.store.log_event(self.name, db.LEARNED, sender, folder, source)
+            if source == "trained":
+                self._refile[sender] = folder
         if folder != self.account.inbox:
             changed = self._promote_domain(sender.rsplit("@", 1)[1], folder, source) or changed
         return changed
@@ -662,6 +667,47 @@ class Sorter:
                     self.store.add_digest_item(self.name, folder, msg.sender, msg.subject, reason)
             report.moved[folder] += len(batch)
         self._commit(inbox, messages)
+
+    def refile_trained(self, report: CycleReport) -> None:
+        """After you train a sender, move their other mail into the new folder too.
+
+        Looks in the inbox and the @-folders the sorter uses (not the black hole,
+        the archive or special folders). Mail that another rule (a subject rule)
+        sends somewhere else stays where it is.
+        """
+        pending, self._refile = self._refile, {}
+        if not pending or not self.setting("refile_on_training"):
+            return
+        inbox = self.account.inbox
+        for sender, folder in pending.items():
+            if self.folder_for(sender) != folder or not self.allowed(folder):
+                continue  # retrained again since, or the folder is gone
+            for source in [inbox] + self.folders:
+                if source in (folder, self.blackhole):
+                    continue
+                batch = []
+                for msg in self.mailbox.fetch_from(source, sender):
+                    rule = self.sender_subject_rule(sender, msg.subject) or self.subject_rule(msg.subject)
+                    if rule and rule.folder != folder:
+                        continue  # follows another rule
+                    batch.append(msg)
+                if not batch:
+                    continue
+                dest = self.destination(folder)
+                log.info(
+                    "[%s] %s %d other message(s) from %s from %s to %s (just trained)",
+                    self.name, "Would move" if self.dry_run else "Moving", len(batch), sender, source, dest,
+                )
+                if self.dry_run:
+                    continue
+                if folder == self.blackhole:
+                    self._mark_read(source, batch)
+                self.mailbox.move(source, [m.uid for m in batch], dest)
+                for msg in batch:
+                    if msg.message_id:
+                        self.store.record_filed(self.name, msg.message_id, sender, dest)
+                    self.store.log_event(self.name, db.MOVED, sender, folder, f"trained, moved from {source}")
+                report.moved[folder] += len(batch)
 
     def delete_old_mail(self, report: CycleReport, today: dt.date | None = None) -> None:
         """Delete mail older than each @-folder's delete-after days (to the trash when there is one)."""
@@ -1185,6 +1231,7 @@ class Sorter:
         self.scan_snooze_folders()
         self.wake_snoozed(report)
         self.sort_inbox(report)
+        self.refile_trained(report)
         self.delete_old_mail(report)
         self.expire_folders(report)
         self.expire_blackhole()

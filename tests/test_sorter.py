@@ -907,3 +907,38 @@ def test_black_holed_mail_is_marked_read(store):
     mb.user_move("INBOX", uid, BLACKHOLE)
     sorter.run_cycle()
     assert [m.seen for m in mb.find(BLACKHOLE, "junk@other.com")] == [True]
+
+
+def test_training_a_sender_moves_their_other_mail_along(store):
+    sorter, mb = make(store)
+    sorter.run_cycle()
+    a = mb.deliver("INBOX", "deals@shop.com")
+    b = mb.deliver("INBOX", "deals@shop.com")
+    c = _deliver_subject(mb, "INBOX", "deals@shop.com", "Your invoice")
+    mb.deliver(FALLBACK, "deals@shop.com")
+    mb.deliver("INBOX", "friend@else.com")
+    store.set_rule("test", "subject", "invoice", LATER, "manual")
+    sorter.run_cycle()  # the invoice follows its subject rule
+    assert len(mb.find(LATER, "deals@shop.com")) == 1
+    mb.user_move("INBOX", a, NEWS)
+    report = sorter.run_cycle()
+    assert sorter.folder_for("deals@shop.com") == NEWS
+    assert len(mb.find(NEWS, "deals@shop.com")) == 3  # moved one, plus the inbox one and the @SaneLater one
+    assert not mb.find("INBOX", "deals@shop.com") and not mb.find(FALLBACK, "deals@shop.com")
+    assert len(mb.find(LATER, "deals@shop.com")) == 1  # the invoice stays
+    assert mb.find("INBOX", "friend@else.com")
+    assert report.moved[NEWS] == 2
+    # Our own moves don't count as more training.
+    assert sorter.run_cycle().learned == 0
+
+
+def test_moving_along_can_be_switched_off(store):
+    sorter, mb = make(store)
+    store.set_setting("test", "refile_on_training", "0")
+    sorter.run_cycle()
+    a = mb.deliver("INBOX", "deals@shop.com")
+    mb.deliver("INBOX", "deals@shop.com")
+    sorter.run_cycle()
+    mb.user_move("INBOX", a, NEWS)
+    sorter.run_cycle()
+    assert len(mb.find("INBOX", "deals@shop.com")) == 1

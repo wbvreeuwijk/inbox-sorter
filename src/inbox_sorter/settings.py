@@ -29,6 +29,7 @@ SETTINGS = (
     Setting("auto_replies", "Move automatic replies", "Move out-of-office and other automatic replies to @SaneLater.", "bool", True),
     Setting("cc_folder", "Use @SaneCC", "Move mail where you are only on CC to @SaneCC (when that folder exists).", "bool", True),
     Setting("content_categories", "Spot newsletters and receipts", "Mail from senders without a rule that is clearly a newsletter goes to @SaneNews, and clearly a receipt or invoice to @SaneBulk (when those folders exist).", "bool", True),
+    Setting("refile_on_training", "Move a trained sender's other mail", "When you move a message to train a sender, their other mail in the inbox and @-folders moves along (unless a subject rule sends it elsewhere).", "bool", True),
     Setting("subject_similarity", "Subject match (%)", "How closely a subject must match a subject rule. Numbers, dates and reply prefixes are ignored, and small spelling differences are allowed. 100 means every word must be there exactly.", "int", 80, 50, 100),
     Setting("ai_mode", "Local AI model", "Reads subject and body of mail from senders without a rule and files it like you would. Suggest only logs its guesses on the Activity page, so you can check it first.", "choice", "suggest",
             choices=(("off", "Off"), ("suggest", "Suggest only (log guesses)"), ("on", "On (file mail)"))),
