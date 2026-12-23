@@ -31,6 +31,7 @@ EVENT_LABELS = {
     "cc": "CC", "autoreply": "Auto-reply", "snoozed": "Back from snooze", "ai": "Filed by AI",
     "ai_guess": "AI guess", "assp_spam": "Reported as spam", "assp_ham": "Reported as not spam",
     "assp_reply": "ASSP reply", "assp_failed": "ASSP report failed",
+    "attachment": "Attachment saved", "attachment_failed": "Attachment not saved",
 }
 FILED = (db.MOVED, db.TRASHED, db.ARCHIVED, db.AUTO_SORTED, db.CC_SORTED, db.AUTO_REPLY, db.AI_SORTED)
 UNKNOWN_LABELS = {
@@ -735,6 +736,126 @@ def create_app(config: Config, store: Store) -> Flask:
         return render_template(
             "unsubscribes.html", account=account, items=store.list_unsubscribes(account)
         )
+
+    from . import attachments as attach_mod, cloud, secretbox as _sb
+    attach = attach_mod.Settings(store, _sb.load_key(config.data_dir))
+
+    @app.get("/attachments")
+    def attachments_page():
+        account = current_account()
+        opts = attach.options(account)
+        app_creds = attach.app()
+        example = attach_mod.folder_path(opts.root, opts.levels, "news@shop.example", "RE: Your invoice 2026-117",
+                                         dt.datetime(2026, 12, 23))
+        return render_template(
+            "attachments.html", account=account, opts=opts, levels=attach_mod.LEVELS, providers=cloud.PROVIDERS,
+            connected={p: attach.connected(account, p) for p in cloud.PROVIDERS},
+            configured={cloud.GOOGLE: bool(app_creds.get("google_client_id")),
+                        cloud.ONEDRIVE: bool(app_creds.get("onedrive_client_id"))},
+            app_creds={k: v for k, v in app_creds.items() if "secret" not in k},
+            has_google_secret=bool(app_creds.get("google_client_secret")),
+            pending=attach.pending(account), example="/".join(example),
+            uploads=store.recent_attachments(account),
+        )
+
+    @app.post("/attachments")
+    def attachments_post():
+        account = current_account()
+        opts = attach.options(account)
+        provider = request.form.get("provider", opts.provider)
+        if provider not in cloud.PROVIDERS:
+            abort(400)
+        try:
+            min_mb = float((request.form.get("min_mb") or "").replace(",", "."))
+            if not 0.1 <= min_mb <= 10000:
+                raise ValueError
+        except ValueError:
+            flash("Enter a size between 0.1 and 10000 MB.", "error")
+            return redirect(url_for("attachments_page", account=account))
+        levels = [lv for lv in (request.form.get(f"level{i}") for i in (1, 2, 3)) if lv in attach_mod.LEVELS]
+        opts = attach_mod.Options(
+            enabled=request.form.getlist("enabled")[-1:] == ["1"], provider=provider, min_mb=min_mb,
+            root=(request.form.get("root") or "").strip()[:80], levels=levels,
+        )
+        if opts.enabled and not attach.connected(account, provider):
+            opts.enabled = False
+            flash(f"Saved, but switched off until {cloud.PROVIDERS[provider]} is connected.", "error")
+        else:
+            flash("Attachment settings saved." + (" Large attachments are now saved to the cloud." if opts.enabled else ""), "ok")
+        attach.save_options(account, opts)
+        return redirect(url_for("attachments_page", account=account))
+
+    @app.post("/attachments/app")
+    def attachments_app():
+        if not is_admin():
+            abort(403)
+        current = attach.app()
+        new = {k: (request.form.get(k) or "").strip() for k in ("google_client_id", "onedrive_client_id", "onedrive_tenant")}
+        secret = (request.form.get("google_client_secret") or "").strip()
+        new["google_client_secret"] = secret or current.get("google_client_secret", "")
+        if request.form.get("clear_google_secret"):
+            new["google_client_secret"] = ""
+        attach.save_app(new)
+        flash("Cloud app settings saved.", "ok")
+        return redirect(url_for("attachments_page", account=current_account()))
+
+    @app.post("/attachments/connect")
+    def attachments_connect():
+        account = current_account()
+        provider = request.form.get("provider", "")
+        if provider not in cloud.PROVIDERS:
+            abort(400)
+        try:
+            flow = cloud.start_sign_in(provider, attach.app())
+        except cloud.CloudError as exc:
+            flash(f"Could not start the {cloud.PROVIDERS[provider]} sign-in: {exc}", "error")
+            return redirect(url_for("attachments_page", account=account))
+        attach.set_pending(account, flow)
+        return redirect(url_for("attachments_page", account=account))
+
+    @app.get("/attachments/poll")
+    def attachments_poll():
+        account = current_account()
+        flow = attach.pending(account)
+        if not flow:
+            return {"state": "none"}
+        if flow["expires_at"] < time.time():
+            attach.set_pending(account, None)
+            return {"state": "error", "message": "The code expired. Start again."}
+        try:
+            tokens = cloud.finish_sign_in(flow["provider"], attach.app(), flow["device_code"])
+        except cloud.Pending:
+            return {"state": "waiting"}
+        except cloud.CloudError as exc:
+            attach.set_pending(account, None)
+            return {"state": "error", "message": str(exc)}
+        attach.save_tokens(account, flow["provider"], tokens)
+        attach.set_pending(account, None)
+        opts = attach.options(account)
+        opts.provider = flow["provider"]
+        attach.save_options(account, opts)
+        flash(f"{cloud.PROVIDERS[flow['provider']]} is connected.", "ok")
+        return {"state": "done"}
+
+    @app.post("/attachments/cancel")
+    def attachments_cancel():
+        account = current_account()
+        attach.set_pending(account, None)
+        return redirect(url_for("attachments_page", account=account))
+
+    @app.post("/attachments/disconnect")
+    def attachments_disconnect():
+        account = current_account()
+        provider = request.form.get("provider", "")
+        if provider not in cloud.PROVIDERS:
+            abort(400)
+        attach.save_tokens(account, provider, None)
+        opts = attach.options(account)
+        if opts.provider == provider and opts.enabled:
+            opts.enabled = False
+            attach.save_options(account, opts)
+        flash(f"{cloud.PROVIDERS[provider]} is disconnected; saving attachments is off.", "ok")
+        return redirect(url_for("attachments_page", account=account))
 
     @app.get("/activity")
     def activity():

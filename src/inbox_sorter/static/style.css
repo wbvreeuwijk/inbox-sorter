@@ -292,6 +292,8 @@ table.events td { vertical-align: top; }
 .pill.ev-learned, .pill.ev-ai_guess { background: var(--md-tertiary-container); color: var(--md-on-tertiary-container); border-color: transparent; }
 .pill.ev-moved_back, .pill.ev-assp_failed, .pill.ev-trashed, .pill.ev-deleted {
   background: var(--md-error-container); color: var(--md-on-error-container); border-color: transparent; }
+.pill.ev-attachment { background: var(--md-success-container); color: var(--md-on-success-container); border-color: transparent; }
+.pill.ev-attachment_failed { background: var(--md-error-container); color: var(--md-on-error-container); border-color: transparent; }
 .pill.ev-archived, .pill.ev-snoozed, .pill.ev-unsubscribe { background: var(--md-secondary-container); color: var(--md-on-secondary-container); border-color: transparent; }
 .logbox {
   height: 65vh; overflow: auto; padding: 12px; border-radius: var(--shape-s);

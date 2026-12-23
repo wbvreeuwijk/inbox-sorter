@@ -310,3 +310,40 @@ def test_log_is_trimmed():
     store.add_log_lines([("me", "2026-12-23 07:00:00", "INFO", f"line {i}") for i in range(30)], keep=10)
     lines = store.log_lines(["me"])
     assert len(lines) == 10 and lines[-1]["message"] == "line 29"
+
+
+def test_attachments_page_and_sign_in(setup, monkeypatch):
+    client, store = setup
+    from inbox_sorter import cloud
+    page = client.get("/attachments?account=me").data
+    assert b"Save large attachments" in page and b"Cloud apps (admin)" in page and b"needs an app ID" in page
+    client.post("/attachments/app", headers=POST, data={"account": "me", "google_client_id": "cid", "google_client_secret": "S3CRETVALUE"})
+    client.post("/attachments/app", headers=POST, data={"account": "me", "google_client_id": "cid", "google_client_secret": ""})
+    page = client.get("/attachments?account=me").data
+    assert b"cid" in page and b"S3CRETVALUE" not in page and b"saved; leave empty" in page
+    # Turning it on before connecting keeps it off.
+    client.post("/attachments", headers=POST, data={"account": "me", "enabled": ["0", "1"], "provider": "google",
+                                                    "min_mb": "2", "root": "Mail", "level1": "sender", "level2": "year"})
+    assert b"switched off until Google Drive is connected" in client.get("/attachments?account=me").data
+
+    monkeypatch.setattr(cloud, "start_sign_in", lambda p, app: {
+        "provider": p, "user_code": "WXYZ", "url": "https://google.com/device", "device_code": "D",
+        "interval": 5, "expires_at": 9e12})
+    client.post("/attachments/connect", headers=POST, data={"account": "me", "provider": "google"})
+    assert b"WXYZ" in client.get("/attachments?account=me").data
+
+    def pending(*a):
+        raise cloud.Pending()
+    monkeypatch.setattr(cloud, "finish_sign_in", pending)
+    assert client.get("/attachments/poll?account=me").get_json() == {"state": "waiting"}
+    monkeypatch.setattr(cloud, "finish_sign_in", lambda *a: {"access_token": "a", "refresh_token": "r", "expires_at": 1})
+    assert client.get("/attachments/poll?account=me").get_json() == {"state": "done"}
+    page = client.get("/attachments?account=me").data
+    assert b"connected" in page and b"WXYZ" not in page
+    client.post("/attachments", headers=POST, data={"account": "me", "enabled": ["0", "1"], "provider": "google",
+                                                    "min_mb": "2", "root": "Mail", "level1": "sender", "level2": "year"})
+    raw = store.get_setting("me", "attachments")
+    assert '"enabled": true' in raw and '"levels": ["sender", "year"]' in raw
+    assert "refresh_token" not in store.get_setting("me", "cloud_tokens_google")
+    client.post("/attachments/disconnect", headers=POST, data={"account": "me", "provider": "google"})
+    assert '"enabled": false' in store.get_setting("me", "attachments")

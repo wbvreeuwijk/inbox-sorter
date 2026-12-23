@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
-from . import assp as assp_mod, classifier, db, subjects
+from . import assp as assp_mod, attachments as attach_mod, classifier, cloud, db, subjects
 from .config import AccountConfig
 from .db import Store
 from . import settings
@@ -121,6 +121,7 @@ class Sorter:
         clock: Callable[[], dt.datetime] = settings.now_local,
         llm=None,
         mailer: Callable | None = None,
+        attachments: attach_mod.Settings | None = None,
     ):
         self.account = account
         self.mailbox = mailbox
@@ -131,6 +132,7 @@ class Sorter:
         self.clock = clock
         self.llm = llm  # an ollama.Ollama, or None
         self.mailer = mailer  # sends an EmailMessage; defaults to the account's SMTP server
+        self.attachments = attachments  # cloud storage for large attachments, if set up
         self.spam_folder: str | None = None
         self.ham_folder: str | None = None
         self._ai_model: classifier.Model | None = None
@@ -613,6 +615,9 @@ class Sorter:
         replies = [m for m in messages if self._is_assp_reply(m)]
         if replies:
             self._handle_assp_replies(inbox, replies)
+        attach_opts = self.attachments.options(self.name) if self.attachments else None
+        if attach_opts and not attach_opts.enabled:
+            attach_opts = None
         for msg in messages:
             if msg in replies:
                 continue
@@ -636,6 +641,8 @@ class Sorter:
                 self.store.log_event(self.name, db.MOVED_BACK, msg.sender, filed_to, subject=msg.subject)
                 report.moved_back += 1
                 continue
+            if attach_opts and msg.size >= attach_opts.min_bytes and self._save_attachments(inbox, msg, attach_opts):
+                continue  # replaced by a copy with links; that copy is sorted next cycle
             text = texts.get(msg.uid, "")
             folder, reason, action = self.decide(msg, text)
             if self.ai_mode() != "off" and msg.uid in texts:
@@ -668,6 +675,55 @@ class Sorter:
                     self.store.add_digest_item(self.name, folder, msg.sender, msg.subject, reason)
             report.moved[folder] += len(batch)
         self._commit(inbox, messages)
+
+    def _save_attachments(self, folder: str, msg: Message, opts) -> bool:
+        """Upload large attachments and swap the message for a copy with links. True if swapped."""
+        raw = self.mailbox.fetch_raw(folder, [msg.uid]).get(msg.uid)
+        if not raw:
+            return False
+        parsed, found = attach_mod.large_attachments(raw, opts.min_bytes)
+        if not found:
+            return False
+        provider_name = cloud.PROVIDERS.get(opts.provider, opts.provider)
+        path = attach_mod.folder_path(opts.root, opts.levels, msg.sender, msg.subject, msg.date)
+        where = "/".join(path)
+        names = ", ".join(f.filename for f in found)
+        if self.dry_run:
+            log.info("[%s] Would save %s from %s to %s: %s", self.name, names, msg.sender, provider_name, where)
+            return False
+        saved = []
+        try:
+            drive = self.attachments.drive(self.name, opts.provider)
+            for found_one in found:
+                _, link = drive.upload(path, attach_mod.clean(found_one.filename, 120), found_one.data, found_one.mime)
+                saved.append((found_one, link, where))
+            drive.save_cache()
+        except cloud.CloudError as exc:
+            log.warning("[%s] Could not save attachments of %s to %s: %s", self.name, msg.sender, provider_name, exc)
+            self.store.log_event(self.name, db.ATTACHMENT_FAILED, msg.sender, provider_name, str(exc)[:300],
+                                 subject=msg.subject)
+            if saved:
+                log.warning("[%s] %d of %d attachment(s) were uploaded; the email is left as it was",
+                            self.name, len(saved), len(found))
+            return False
+        new = attach_mod.replace_with_links(parsed, saved, provider_name)
+        self.mailbox.append(folder, new, seen=msg.seen, date=msg.date)
+        # Keep the original in the server's Trash, even when the black hole doesn't use it.
+        finder = getattr(self.mailbox, "find_trash_folder", None)
+        trash = self.trash or (finder() if finder else None)
+        if trash and trash != folder:
+            self.mailbox.move(folder, [msg.uid], trash)
+        else:
+            self.mailbox.delete(folder, [msg.uid])
+        for found_one, link, _ in saved:
+            self.store.record_attachment(self.name, msg.message_id, msg.sender, msg.subject, found_one.filename,
+                                         len(found_one.data), opts.provider, where, link)
+            self.store.log_event(self.name, db.ATTACHMENT, msg.sender, provider_name,
+                                 f"{found_one.filename} ({attach_mod.human_size(len(found_one.data))}) in {where}: {link}",
+                                 subject=msg.subject)
+        log.info("[%s] Saved %s from %s to %s (%s); the email now links to it",
+                 self.name, names, msg.sender, provider_name, where)
+        return True
 
     def refile_trained(self, report: CycleReport) -> None:
         """After you train a sender, move their other mail into the new folder too.

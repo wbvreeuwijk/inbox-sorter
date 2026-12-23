@@ -1,0 +1,158 @@
+{% extends "base.html" %}
+{% block title %}Attachments · inbox-sorter{% endblock %}
+{% block content %}
+<h1>Attachments</h1>
+
+<div class="card">
+  <h2>Save large attachments to the cloud</h2>
+  <p class="muted" style="margin-top:0">When new mail arrives with an attachment at least this big, the sorter uploads it to
+    {{ providers[opts.provider] }} and replaces it in the email with a short note and a link. The original email goes to your Trash
+    folder (or is deleted when the server has none), so you can still get it back there for a while. Signed or encrypted email is left alone.</p>
+  <form method="post" action="{{ url_for('attachments_post') }}" class="stack"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="account" value="{{ account }}">
+    <input type="hidden" name="enabled" value="0">
+    <label class="check"><input type="checkbox" class="switch" name="enabled" value="1" {{ 'checked' if opts.enabled }}> Save large attachments</label>
+    <label>Save to
+      <select name="provider">
+        {% for key, name in providers.items() %}<option value="{{ key }}" {{ 'selected' if key == opts.provider }}>{{ name }}{{ ' (connected)' if connected[key] else '' }}</option>{% endfor %}
+      </select>
+    </label>
+    <label>Only attachments of at least (MB)
+      <input name="min_mb" type="number" min="0.1" max="10000" step="0.1" value="{{ '%g' % opts.min_mb }}" style="max-width:160px">
+    </label>
+    <label>Main folder
+      <input name="root" value="{{ opts.root }}" maxlength="80" placeholder="leave empty to use the top level">
+    </label>
+    <div>
+      <div class="muted" style="font-size:12px;font-weight:500;letter-spacing:.4px;margin-bottom:6px">Folders inside it</div>
+      <div class="toolbar" style="margin:0">
+        {% for i in (1, 2, 3) %}
+        <select name="level{{ i }}" aria-label="Folder level {{ i }}">
+          <option value="">{{ '(none)' if i > 1 else '(none, all in the main folder)' }}</option>
+          {% for key, label in levels.items() %}<option value="{{ key }}" {{ 'selected' if opts.levels|length >= i and opts.levels[i-1] == key }}>{{ label }}</option>{% endfor %}
+        </select>
+        {% if i < 3 %}<span class="muted">/</span>{% endif %}
+        {% endfor %}
+      </div>
+      <p class="muted" style="margin:8px 0 0">Example: <code>{{ example }}/invoice.pdf</code></p>
+    </div>
+    <button class="primary">Save</button>
+  </form>
+</div>
+
+<div class="card">
+  <h2>Connections</h2>
+  {% if pending %}
+  <div class="flash" id="signin">
+    To connect {{ providers[pending.provider] }}, open <a href="{{ pending.url }}" target="_blank" rel="noopener">{{ pending.url }}</a>
+    on any phone or computer and enter this code: <strong style="font-size:20px;letter-spacing:2px;margin-left:6px">{{ pending.user_code }}</strong>
+    <div class="muted" id="signin-state" style="margin-top:6px;color:inherit">Waiting for you to sign in…</div>
+  </div>
+  <form method="post" action="{{ url_for('attachments_cancel') }}" class="inline"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="account" value="{{ account }}"><button>Cancel</button></form>
+  <script>
+  (function () {
+    var state = document.getElementById('signin-state');
+    function poll() {
+      fetch('{{ url_for("attachments_poll", account=account) }}', {credentials: 'same-origin'})
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (d.state === 'done' || d.state === 'none') { location.reload(); return; }
+          if (d.state === 'error') { state.textContent = 'Sign-in failed: ' + d.message; return; }
+          setTimeout(poll, {{ (pending.interval or 5) * 1000 }});
+        }).catch(function () { setTimeout(poll, 10000); });
+    }
+    setTimeout(poll, {{ (pending.interval or 5) * 1000 }});
+  })();
+  </script>
+  {% endif %}
+  <table class="stack">
+    <tr><th>Service</th><th>Status</th><th></th></tr>
+    {% for key, name in providers.items() %}
+    <tr>
+      <td><strong>{{ name }}</strong></td>
+      <td data-label="Status">
+        {% if connected[key] %}<span class="pill ok">connected</span>
+        {% elif not configured[key] %}<span class="pill">needs an app ID{{ ' (see below)' if is_admin else ' (ask the admin)' }}</span>
+        {% else %}<span class="pill">not connected</span>{% endif %}
+      </td>
+      <td class="stack-row">
+        {% if connected[key] %}
+        <form method="post" action="{{ url_for('attachments_disconnect') }}" class="inline"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+          <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="provider" value="{{ key }}">
+          <button class="link">Disconnect</button></form>
+        {% endif %}
+        {% if configured[key] %}
+        <form method="post" action="{{ url_for('attachments_connect') }}" class="inline"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+          <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="provider" value="{{ key }}">
+          <button class="{{ '' if connected[key] else 'tonal' }}">{{ 'Connect again' if connected[key] else 'Connect' }}</button></form>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+
+{% if uploads %}
+<div class="card">
+  <h2>Recently saved</h2>
+  <div class="scrollbox">
+    <table class="stack">
+      <thead><tr><th>When</th><th>File</th><th>From</th><th>Folder</th></tr></thead>
+      <tbody>
+      {% for u in uploads %}
+      <tr>
+        <td class="muted nowrap">{{ u.ts|local }}</td>
+        <td class="wrap">{% if u.link %}<a href="{{ u.link }}" target="_blank" rel="noopener">{{ u.filename }}</a>{% else %}{{ u.filename }}{% endif %}
+          <span class="muted">({{ (u.size / 1048576)|round(1) }} MB)</span></td>
+        <td class="wrap label" data-label="From">{{ u.sender }}<br><span class="muted">{{ u.subject }}</span></td>
+        <td class="wrap label muted" data-label="Folder">{{ providers.get(u.provider, u.provider) }}: {{ u.path }}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
+
+{% if is_admin %}
+<div class="card">
+  <h2>Cloud apps (admin)</h2>
+  <p class="muted" style="margin-top:0">Google and Microsoft only let an app use Drive or OneDrive once it is registered. You register your own free app once;
+    after that everyone on this Pi can connect their own Drive or OneDrive with a sign-in code. Nothing goes through anyone else's server.</p>
+  <details>
+    <summary>How to get a Google client ID</summary>
+    <ol style="margin:0;padding-left:20px">
+      <li>Go to <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">console.cloud.google.com</a> and create a project.</li>
+      <li>Under APIs &amp; Services → Library, enable the <strong>Google Drive API</strong>.</li>
+      <li>Under OAuth consent screen (Google Auth Platform), choose External, fill in the app name and your email, and add the scope <code>…/auth/drive.file</code>.
+        Then publish the app (In production). In Testing mode Google signs you out every 7 days.</li>
+      <li>Under Credentials (Clients), create an OAuth client ID of type <strong>TVs and Limited Input devices</strong>.</li>
+      <li>Copy the client ID and client secret here.</li>
+    </ol>
+    <p class="muted" style="margin:0">The sorter only asks for <code>drive.file</code>: it can see the files it saved itself, nothing else in your Drive.
+      Google shows an "unverified app" warning at sign-in because the app is yours and not reviewed; choose Advanced → continue.</p>
+  </details>
+  <details style="margin-top:8px">
+    <summary>How to get a Microsoft application ID</summary>
+    <ol style="margin:0;padding-left:20px">
+      <li>Go to <a href="https://entra.microsoft.com/" target="_blank" rel="noopener">entra.microsoft.com</a> → App registrations → New registration
+        (with your personal Microsoft account; you may be asked to create a free directory first).</li>
+      <li>Choose <strong>Personal Microsoft accounts only</strong> (or "any organizational directory and personal accounts" for work OneDrive too). No redirect URI is needed.</li>
+      <li>Under Authentication, set <strong>Allow public client flows</strong> to Yes.</li>
+      <li>Under API permissions, add Microsoft Graph → Delegated → <strong>Files.ReadWrite</strong>.</li>
+      <li>Copy the Application (client) ID here. Tenant: <code>consumers</code> for personal OneDrive, <code>common</code> if work accounts should work too.</li>
+    </ol>
+  </details>
+  <form method="post" action="{{ url_for('attachments_app') }}" class="stack" style="margin-top:16px"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+    <input type="hidden" name="account" value="{{ account }}">
+    <label>Google client ID<input name="google_client_id" value="{{ app_creds.get('google_client_id', '') }}" autocomplete="off"></label>
+    <label>Google client secret<input name="google_client_secret" type="password" autocomplete="off"
+      placeholder="{{ 'saved; leave empty to keep it' if has_google_secret else '' }}"></label>
+    <label>Microsoft application (client) ID<input name="onedrive_client_id" value="{{ app_creds.get('onedrive_client_id', '') }}" autocomplete="off"></label>
+    <label>Microsoft tenant<input name="onedrive_tenant" value="{{ app_creds.get('onedrive_tenant', '') }}" placeholder="consumers"></label>
+    <button class="primary">Save app settings</button>
+  </form>
+</div>
+{% endif %}
+{% endblock %}

@@ -103,7 +103,7 @@ class FakeMailbox:
         for uid in uids:
             self.folders[folder][uid] = dataclasses.replace(self.folders[folder][uid], seen=False)
 
-    def append(self, folder, message, seen=False):
+    def append(self, folder, message, seen=False, date=None):
         import email
         import email.policy
         parsed = email.message_from_bytes(message, policy=email.policy.default)

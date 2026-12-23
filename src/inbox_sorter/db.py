@@ -184,6 +184,20 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_account_ts ON events (account, ts);
 
+CREATE TABLE IF NOT EXISTS attachment_uploads (
+    id         INTEGER PRIMARY KEY,
+    account    TEXT NOT NULL,
+    ts         TEXT NOT NULL DEFAULT (datetime('now')),
+    message_id TEXT NOT NULL DEFAULT '',
+    sender     TEXT NOT NULL DEFAULT '',
+    subject    TEXT NOT NULL DEFAULT '',
+    filename   TEXT NOT NULL,
+    size       INTEGER NOT NULL DEFAULT 0,
+    provider   TEXT NOT NULL,
+    path       TEXT NOT NULL DEFAULT '',
+    link       TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS log_lines (
     id      INTEGER PRIMARY KEY,
     account TEXT NOT NULL DEFAULT '',   -- '' for lines not about one account
@@ -222,6 +236,8 @@ ASSP_HAM = "assp_ham"      # reported to ASSP as not spam
 ASSP_REPLY = "assp_reply"  # a reply from ASSP to a report
 ASSP_FAILED = "assp_failed"
 ARCHIVED = "archived"      # expired out of an @-folder into the archive folder
+ATTACHMENT = "attachment"          # a large attachment saved to the cloud
+ATTACHMENT_FAILED = "attachment_failed"
 DELETED = "deleted"        # older than its folder's delete-after days
 
 
@@ -568,6 +584,25 @@ class Store:
                 "SELECT DISTINCT action FROM events WHERE account=? ORDER BY action", (account,)
             ).fetchall()
         return [r["action"] for r in rows]
+
+    # --- attachments saved to the cloud ----------------------------------
+
+    def record_attachment(self, account: str, message_id: str, sender: str, subject: str, filename: str,
+                          size: int, provider: str, path: str, link: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO attachment_uploads
+                   (account, message_id, sender, subject, filename, size, provider, path, link)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (account, message_id, sender, subject[:200], filename, size, provider, path, link),
+            )
+
+    def recent_attachments(self, account: str, limit: int = 100) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM attachment_uploads WHERE account=? ORDER BY id DESC LIMIT ?", (account, limit)
+            ).fetchall()
+        return [dict(r) for r in rows]
 
     # --- sorter log (what you'd see with docker logs) ----------------------
 

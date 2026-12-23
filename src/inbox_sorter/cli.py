@@ -42,8 +42,10 @@ def run_account(config: Config, account: AccountConfig, store: Store, stop: thre
             if config.ai.ollama_url:
                 llm = Ollama(config.ai.ollama_url, config.ai.ollama_model, config.ai.ollama_timeout,
                              config.ai.folder_descriptions)
+            from . import attachments, secretbox
+            attach = attachments.Settings(store, secretbox.load_key(config.data_dir))
             sorter = Sorter(account, mailbox, store, config.dry_run, unsubscriber,
-                            web_url=config.web.public_url, llm=llm)
+                            web_url=config.web.public_url, llm=llm, attachments=attach)
             sorter.apply_config_rules()
             backoff = 5
             while not stop.is_set():

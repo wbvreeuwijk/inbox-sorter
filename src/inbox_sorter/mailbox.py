@@ -49,6 +49,7 @@ class Message:
     references: str = ""
     auto_reply_header: bool = False  # X-Autoreply, X-Autorespond and similar
     seen: bool = True
+    size: int = 0  # RFC822.SIZE in bytes
 
 
 AUTO_REPLY_SUBJECTS = (
@@ -129,8 +130,8 @@ class Mailbox(Protocol):
     def mark_seen(self, folder: str, uids: list[int]) -> None:
         """Mark messages as read."""
 
-    def append(self, folder: str, message: bytes, seen: bool = False) -> None:
-        """Add a new message to a folder."""
+    def append(self, folder: str, message: bytes, seen: bool = False, date: dt.datetime | None = None) -> None:
+        """Add a new message to a folder (with its original received date, if given)."""
 
     def list_folders(self) -> list[tuple[str, str]]:
         """Return (name, hierarchy delimiter) for every selectable folder."""
@@ -297,14 +298,14 @@ class ImapMailbox:
             self._select(folder, readonly=False)
             self.client.add_flags(uids, [b"\\Seen"])
 
-    def append(self, folder: str, message: bytes, seen: bool = False) -> None:
-        self.client.append(folder, message, flags=[b"\\Seen"] if seen else [])
+    def append(self, folder: str, message: bytes, seen: bool = False, date: dt.datetime | None = None) -> None:
+        self.client.append(folder, message, flags=[b"\\Seen"] if seen else [], msg_time=date)
 
     def _fetch(self, uids: list[int]) -> list[Message]:
         messages: list[Message] = []
         for start in range(0, len(uids), FETCH_BATCH):
             batch = uids[start : start + FETCH_BATCH]
-            data = self.client.fetch(batch, [b"ENVELOPE", b"INTERNALDATE", b"FLAGS", HEADER_FIELDS])
+            data = self.client.fetch(batch, [b"ENVELOPE", b"INTERNALDATE", b"FLAGS", b"RFC822.SIZE", HEADER_FIELDS])
             for uid in batch:
                 item = data.get(uid, {})
                 env = item.get(b"ENVELOPE")
@@ -330,6 +331,7 @@ class ImapMailbox:
                         references=headers.get("references", ""),
                         auto_reply_header=bool(headers.get("x-autoreply") or headers.get("x-autorespond")),
                         seen=b"\\Seen" in (item.get(b"FLAGS") or ()),
+                        size=int(item.get(b"RFC822.SIZE") or 0),
                     )
                 )
         return messages
