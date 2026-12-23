@@ -346,7 +346,7 @@ class Sorter:
         changed = self.store.set_rule(self.name, "sender", sender, folder, source)
         if changed:
             log.info("[%s] Learned (%s): %s -> %s", self.name, source, sender, folder)
-            self.store.log_event(self.name, db.LEARNED, sender, folder, source)
+            self.store.log_event(self.name, db.LEARNED, sender, folder, source, subject=msg.subject)
             if source == "trained":
                 self._refile[sender] = folder
         if folder != self.account.inbox:
@@ -367,11 +367,11 @@ class Sorter:
             if folder == default:
                 self.store.delete_rule(self.name, current.kind, current.value)
                 log.info("[%s] Learned (%s): %s back to its usual %s", self.name, source, current.value, folder)
-                self.store.log_event(self.name, db.LEARNED, sender, folder, f"{source}, subject rule removed")
+                self.store.log_event(self.name, db.LEARNED, sender, folder, f"{source}, subject rule removed", subject=msg.subject)
                 return True
             self.store.set_rule(self.name, current.kind, current.value, folder, source)
             log.info("[%s] Learned (%s): %s -> %s", self.name, source, current.value, folder)
-            self.store.log_event(self.name, db.LEARNED, sender, folder, f'{source}, subject "{current.value.split("|", 1)[1]}"')
+            self.store.log_event(self.name, db.LEARNED, sender, folder, f'{source}, subject "{current.value.split("|", 1)[1]}"', subject=msg.subject)
             return True
         if not default or default == folder or default in (self.blackhole, self.trash):
             return None
@@ -389,7 +389,7 @@ class Sorter:
         self.store.set_rule(self.name, "sender_subject", value, folder, source)
         log.info("[%s] Learned (%s): %s with subject like \"%s\" -> %s (others stay in %s)",
                  self.name, source, sender, text, folder, default)
-        self.store.log_event(self.name, db.LEARNED, sender, folder, f'{source}, subject "{text}"')
+        self.store.log_event(self.name, db.LEARNED, sender, folder, f'{source}, subject "{text}"', subject=msg.subject)
         return True
 
     def _still_has_mail_from(self, folder: str, sender: str) -> bool:
@@ -594,6 +594,7 @@ class Sorter:
                     self.store.log_event(
                         self.name, db.AI_GUESS, msg.sender, pred.folder,
                         f"{who} {pct}% sure" + ("" if pct >= self.setting("ai_confidence") else ", below the threshold"),
+                        subject=msg.subject,
                     )
         folder, reason = self.classify_unknown(msg)
         return folder, reason, db.AUTO_SORTED
@@ -632,7 +633,7 @@ class Sorter:
                 self._learn(msg, inbox, "trained")
                 self._ai_learn(inbox, [msg], "trained")
                 self.store.forget_filed(self.name, msg.message_id)
-                self.store.log_event(self.name, db.MOVED_BACK, msg.sender, filed_to)
+                self.store.log_event(self.name, db.MOVED_BACK, msg.sender, filed_to, subject=msg.subject)
                 report.moved_back += 1
                 continue
             text = texts.get(msg.uid, "")
@@ -662,7 +663,7 @@ class Sorter:
             for msg, reason, action in batch:
                 if msg.message_id:
                     self.store.record_filed(self.name, msg.message_id, msg.sender, dest)
-                self.store.log_event(self.name, action, msg.sender, folder, reason)
+                self.store.log_event(self.name, action, msg.sender, folder, reason, subject=msg.subject)
                 if action != db.TRASHED:
                     self.store.add_digest_item(self.name, folder, msg.sender, msg.subject, reason)
             report.moved[folder] += len(batch)
@@ -706,7 +707,7 @@ class Sorter:
                 for msg in batch:
                     if msg.message_id:
                         self.store.record_filed(self.name, msg.message_id, sender, dest)
-                    self.store.log_event(self.name, db.MOVED, sender, folder, f"trained, moved from {source}")
+                    self.store.log_event(self.name, db.MOVED, sender, folder, f"trained, moved from {source}", subject=msg.subject)
                 report.moved[folder] += len(batch)
 
     def delete_old_mail(self, report: CycleReport, today: dt.date | None = None) -> None:
@@ -744,7 +745,7 @@ class Sorter:
                         self.store.record_filed(self.name, msg.message_id, msg.sender, trash)
                     else:
                         self.store.forget_filed(self.name, msg.message_id)
-                self.store.log_event(self.name, db.DELETED, msg.sender, folder, f"older than {days} days")
+                self.store.log_event(self.name, db.DELETED, msg.sender, folder, f"older than {days} days", subject=msg.subject)
             report.deleted += len(batch)
 
     def expire_folders(self, report: CycleReport, today: dt.date | None = None) -> None:
@@ -783,7 +784,7 @@ class Sorter:
             for msg in batch:
                 if msg.message_id:
                     self.store.record_filed(self.name, msg.message_id, msg.sender, self.archive)
-                self.store.log_event(self.name, db.ARCHIVED, msg.sender, self.archive, f"expired from {folder}")
+                self.store.log_event(self.name, db.ARCHIVED, msg.sender, self.archive, f"expired from {folder}", subject=msg.subject)
             report.archived += len(batch)
 
     # --- local AI model --------------------------------------------------
@@ -930,12 +931,12 @@ class Sorter:
                     except Exception as exc:
                         detail = f"{type(exc).__name__}: {exc}"
                         self.store.record_assp_report(self.name, key, kind, False, detail)
-                        self.store.log_event(self.name, db.ASSP_FAILED, msg.sender, folder, detail[:200])
+                        self.store.log_event(self.name, db.ASSP_FAILED, msg.sender, folder, detail[:200], subject=msg.subject)
                         log.warning("[%s] Could not report %s to ASSP: %s", self.name, msg.sender, detail)
                         continue
                     self.store.record_assp_report(self.name, key, kind, True, f"sent to {to_addr}", report_id)
                     self.store.log_event(self.name, db.ASSP_SPAM if kind == assp_mod.SPAM else db.ASSP_HAM,
-                                         msg.sender, folder, f"{msg.subject[:80]}")
+                                         msg.sender, folder, "", subject=msg.subject)
                     log.info("[%s] Reported %s to ASSP as %s: %s", self.name, msg.sender, kind, msg.subject[:60])
                 reported.append(msg)
             if not reported:
@@ -982,7 +983,7 @@ class Sorter:
         for msg in replies:
             text = " ".join(texts.get(msg.uid, "").split())
             log.info("[%s] ASSP replied: %s | %s", self.name, msg.subject[:80], text[:200])
-            self.store.log_event(self.name, db.ASSP_REPLY, msg.sender, inbox, f"{msg.subject[:80]}: {text[:300]}")
+            self.store.log_event(self.name, db.ASSP_REPLY, msg.sender, inbox, text[:300], subject=msg.subject)
         if self.account.assp.remove_replies and not self.dry_run:
             self.mailbox.delete(inbox, [m.uid for m in replies])
 
@@ -1093,7 +1094,7 @@ class Sorter:
                 self.mailbox.move(folder, uids, inbox)
                 for msg in back:
                     self.store.record_filed(self.name, msg.message_id, msg.sender, inbox)
-                    self.store.log_event(self.name, db.SNOOZE_RETURNED, msg.sender, folder)
+                    self.store.log_event(self.name, db.SNOOZE_RETURNED, msg.sender, folder, subject=msg.subject)
                 report.moved[inbox] += len(back)
             for item in items:
                 self.store.unsnooze(self.name, item["message_id"])
@@ -1215,7 +1216,7 @@ class Sorter:
             for msg in messages:
                 if msg.message_id:
                     self.store.record_filed(self.name, msg.message_id, sender, dest)
-                self.store.log_event(self.name, db.MOVED, sender, folder, "deep clean")
+                self.store.log_event(self.name, db.MOVED, sender, folder, "deep clean", subject=msg.subject)
             self.store.remove_deepclean_sender(self.name, sender)
             return f"moved {len(messages)} messages from {sender} to {dest}"
         return f"unknown job {kind}"

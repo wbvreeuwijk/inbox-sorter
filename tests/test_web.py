@@ -271,3 +271,42 @@ def test_delete_after_days_and_sender_subject_rules(setup):
     r = client.post("/rules", headers=POST, data={"account": "me", "action": "add", "kind": "sender_subject",
                                                   "value": "no-bar", "folder": "@SaneLater"})
     assert b"sender | subject words" in client.get(r.headers["Location"]).data
+
+
+def test_activity_events_filters_and_log(setup):
+    client, store = setup
+    store.log_event("me", "moved", "a@shop.com", "@SaneLater", "rule", subject="Your order 123")
+    store.log_event("me", "learned", "b@else.com", "@SaneLater", "trained")
+    page = client.get("/activity?account=me").data
+    assert b"Your order 123" in page and b"b@else.com" in page
+    page = client.get("/activity?account=me&action=moved").data
+    assert b"a@shop.com" in page and b"b@else.com" not in page
+    page = client.get("/activity?account=me&q=order").data
+    assert b"a@shop.com" in page and b"b@else.com" not in page
+
+    import logging
+    from inbox_sorter import logbook
+    handler = logbook.DbLogHandler(store)
+    logger = logging.getLogger("inbox_sorter.test")
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    logger.info("[%s] Moving %s -> %s", "me", "a@shop.com", "@SaneLater")
+    logger.warning("[%s] Something odd <b>", "other")
+    logger.info("Starting inbox-sorter")
+    handler.flush()
+    logger.removeHandler(handler)
+    page = client.get("/activity?account=me&tab=log").data
+    assert b"Moving a@shop.com -&gt; @SaneLater" in page
+    assert b"Something odd" not in page  # another account
+    assert b"Starting inbox-sorter" in page  # the admin sees general lines
+    data = client.get("/activity/log.json?account=me").get_json()
+    first = data["lines"][0]["id"]
+    assert [l["message"] for l in data["lines"]] == ["Moving a@shop.com -> @SaneLater", "Starting inbox-sorter"]
+    assert client.get(f"/activity/log.json?account=me&after={first}").get_json()["lines"][0]["message"] == "Starting inbox-sorter"
+
+
+def test_log_is_trimmed():
+    store = Store(":memory:")
+    store.add_log_lines([("me", "2026-12-23 07:00:00", "INFO", f"line {i}") for i in range(30)], keep=10)
+    lines = store.log_lines(["me"])
+    assert len(lines) == 10 and lines[-1]["message"] == "line 29"

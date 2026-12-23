@@ -1,16 +1,101 @@
 {% extends "base.html" %}
 {% block title %}Activity · inbox-sorter{% endblock %}
 {% block content %}
-<h1>Recent activity</h1>
-<div class="card">
-  <table>
-    <tr><th>When (UTC)</th><th>What</th><th>Sender</th><th>Folder</th><th>Details</th></tr>
-    {% set labels = {'moved': 'Filed', 'trashed': 'Trashed', 'learned': 'Learned', 'moved_back': 'Moved back', 'unsubscribe': 'Unsubscribe', 'auto': 'Auto-sorted', 'archived': 'Archived', 'deleted': 'Deleted (old)', 'cc': 'CC', 'autoreply': 'Auto-reply', 'snoozed': 'Back from snooze', 'ai': 'Filed by AI', 'ai_guess': 'AI guess', 'assp_spam': 'Reported as spam', 'assp_ham': 'Reported as not spam', 'assp_reply': 'ASSP reply', 'assp_failed': 'ASSP report failed'} %}
-    {% for e in events %}
-    <tr><td class="muted">{{ e.ts }}</td><td>{{ labels.get(e.action, e.action) }}</td><td>{{ e.sender }}</td><td>{{ e.folder }}</td><td class="muted">{{ e.detail }}</td></tr>
-    {% else %}
-    <tr><td colspan="5" class="muted">Nothing yet.</td></tr>
-    {% endfor %}
-  </table>
+<h1>Activity</h1>
+<div class="toolbar">
+  <span class="segmented">
+    <a href="{{ url_for('activity', account=account, tab='events') }}" class="{{ 'active' if tab == 'events' }}">Events</a><a href="{{ url_for('activity', account=account, tab='log') }}" class="{{ 'active' if tab == 'log' }}">Sorter log</a>
+  </span>
 </div>
+
+{% if tab == 'log' %}
+<div class="card">
+  <form method="get" class="toolbar" id="logform">
+    <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="tab" value="log">
+    <select name="level" aria-label="Level" onchange="this.form.submit()">
+      <option value="" {{ 'selected' if not level }}>All lines</option>
+      <option value="WARNING" {{ 'selected' if level == 'WARNING' }}>Warnings and errors</option>
+      <option value="ERROR" {{ 'selected' if level == 'ERROR' }}>Errors only</option>
+    </select>
+    <input name="q" value="{{ q }}" placeholder="Search the log" aria-label="Search the log">
+    <button>Filter</button>
+    <label class="check"><input type="checkbox" id="live" checked> Live</label>
+    <span class="muted grow-right" id="logcount">{{ lines|length }} line{{ '' if lines|length == 1 else 's' }}</span>
+  </form>
+  <div class="logbox" id="logbox" tabindex="0" aria-label="Sorter log" role="log">{% for l in lines %}<div class="logline lvl-{{ l.level|lower }}" data-id="{{ l.id }}"><span class="ts">{{ l.when }}</span> <span class="lvl">{{ l.level }}</span>{% if l.account == '' %} <span class="sys">system</span>{% endif %} <span class="msg">{{ l.message }}</span></div>{% else %}<div class="muted" id="logempty">Nothing logged yet. Lines appear here a few seconds after the sorter writes them.</div>{% endfor %}</div>
+  <p class="muted" style="margin:8px 0 0">The last 5000 lines of what the sorter did for this account, in your time zone{% if is_admin %}, plus general lines marked "system"{% endif %}. Updates every 10 seconds while Live is on.</p>
+</div>
+<script>
+(function () {
+  var box = document.getElementById('logbox'), live = document.getElementById('live');
+  var count = document.getElementById('logcount');
+  var params = new URLSearchParams(new FormData(document.getElementById('logform')));
+  function atBottom() { return box.scrollHeight - box.scrollTop - box.clientHeight < 40; }
+  function lastId() { var l = box.querySelector('.logline:last-child'); return l ? l.dataset.id : 0; }
+  box.scrollTop = box.scrollHeight;
+  function add(line) {
+    var div = document.createElement('div');
+    div.className = 'logline lvl-' + line.level.toLowerCase();
+    div.dataset.id = line.id;
+    [['ts', line.when], ['lvl', line.level]].concat(line.account === '' ? [['sys', 'system']] : []).concat([['msg', line.message]])
+      .forEach(function (p, i) {
+        if (i) div.appendChild(document.createTextNode(' '));
+        var s = document.createElement('span'); s.className = p[0]; s.textContent = p[1]; div.appendChild(s);
+      });
+    box.appendChild(div);
+  }
+  function poll() {
+    if (!live.checked || document.hidden) return;
+    params.set('after', lastId());
+    fetch('{{ url_for("activity_log_json") }}?' + params.toString(), {credentials: 'same-origin'})
+      .then(function (r) { return r.ok ? r.json() : {lines: []}; })
+      .then(function (data) {
+        if (!data.lines.length) return;
+        var stick = atBottom(), empty = document.getElementById('logempty');
+        if (empty) empty.remove();
+        data.lines.forEach(add);
+        while (box.children.length > 2000) box.removeChild(box.firstChild);
+        count.textContent = box.children.length + ' lines';
+        if (stick) box.scrollTop = box.scrollHeight;
+      }).catch(function () {});
+  }
+  setInterval(poll, 10000);
+})();
+</script>
+{% else %}
+<div class="card">
+  <form method="get" class="toolbar">
+    <input type="hidden" name="account" value="{{ account }}"><input type="hidden" name="tab" value="events">
+    <select name="action" aria-label="Type" onchange="this.form.submit()">
+      <option value="">Everything</option>
+      {% for a in actions %}<option value="{{ a }}" {{ 'selected' if a == action }}>{{ labels.get(a, a) }}</option>{% endfor %}
+    </select>
+    <input name="q" value="{{ q }}" placeholder="Sender, folder, subject or detail" aria-label="Search">
+    <select name="limit" aria-label="How many" onchange="this.form.submit()">
+      {% for n in (200, 500, 1000, 2000) %}<option {{ 'selected' if n == limit }}>{{ n }}</option>{% endfor %}
+    </select>
+    <button>Filter</button>
+    <span class="muted grow-right">{{ events|length }} event{{ '' if events|length == 1 else 's' }}</span>
+  </form>
+  <div class="scrollbox">
+    <table class="events stack">
+      <thead><tr><th>When</th><th>What</th><th>Sender</th><th>Subject</th><th>Folder</th><th>Details</th></tr></thead>
+      <tbody>
+      {% for e in events %}
+      <tr>
+        <td class="muted nowrap" data-label="When" title="{{ e.ts }} UTC">{{ e.ts|local }}</td>
+        <td data-label="What"><span class="pill ev-{{ e.action }}">{{ labels.get(e.action, e.action) }}</span></td>
+        <td data-label="Sender" class="wrap label">{{ e.sender }}</td>
+        <td data-label="Subject" class="wrap">{{ e.subject or '' }}</td>
+        <td data-label="Folder" class="label">{{ e.folder }}</td>
+        <td data-label="Details" class="muted wrap label">{{ e.detail }}</td>
+      </tr>
+      {% else %}
+      <tr><td colspan="6" class="muted">Nothing {{ 'matches' if action or q else 'yet' }}.</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
 {% endblock %}

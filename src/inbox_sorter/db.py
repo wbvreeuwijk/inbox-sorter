@@ -184,6 +184,15 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_account_ts ON events (account, ts);
 
+CREATE TABLE IF NOT EXISTS log_lines (
+    id      INTEGER PRIMARY KEY,
+    account TEXT NOT NULL DEFAULT '',   -- '' for lines not about one account
+    ts      TEXT NOT NULL,
+    level   TEXT NOT NULL,
+    message TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS log_lines_account ON log_lines (account, id);
+
 CREATE TABLE IF NOT EXISTS unsubscribes (
     id      INTEGER PRIMARY KEY,
     account TEXT NOT NULL,
@@ -239,6 +248,10 @@ class Store:
             self._conn.executescript(SCHEMA)
             try:  # added after the first release
                 self._conn.execute("ALTER TABLE account_folders ADD COLUMN archive TEXT")
+            except sqlite3.OperationalError:
+                pass
+            try:  # added later: the subject of the message an event is about
+                self._conn.execute("ALTER TABLE events ADD COLUMN subject TEXT NOT NULL DEFAULT ''")
             except sqlite3.OperationalError:
                 pass
             self._migrate_rules_kinds()
@@ -524,19 +537,75 @@ class Store:
 
     # --- events and statistics ------------------------------------------
 
-    def log_event(self, account: str, action: str, sender: str = "", folder: str = "", detail: str = "") -> None:
+    def log_event(
+        self, account: str, action: str, sender: str = "", folder: str = "", detail: str = "", subject: str = ""
+    ) -> None:
         with self._lock, self._conn:
             self._conn.execute(
-                "INSERT INTO events (account, action, sender, folder, detail) VALUES (?, ?, ?, ?, ?)",
-                (account, action, sender, folder, detail),
+                "INSERT INTO events (account, action, sender, folder, detail, subject) VALUES (?, ?, ?, ?, ?, ?)",
+                (account, action, sender, folder, detail, (subject or "")[:200]),
             )
 
-    def recent_events(self, account: str, limit: int = 200) -> list[dict]:
+    def recent_events(
+        self, account: str, limit: int = 200, action: str = "", search: str = ""
+    ) -> list[dict]:
+        query, args = "SELECT * FROM events WHERE account=?", [account]
+        if action:
+            query += " AND action=?"
+            args.append(action)
+        if search:
+            query += " AND (sender LIKE ? OR folder LIKE ? OR detail LIKE ? OR subject LIKE ?)"
+            args += [f"%{search}%"] * 4
+        query += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        with self._lock:
+            rows = self._conn.execute(query, args).fetchall()
+        return [dict(r) for r in rows]
+
+    def event_actions(self, account: str) -> list[str]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT * FROM events WHERE account=? ORDER BY id DESC LIMIT ?", (account, limit)
+                "SELECT DISTINCT action FROM events WHERE account=? ORDER BY action", (account,)
             ).fetchall()
-        return [dict(r) for r in rows]
+        return [r["action"] for r in rows]
+
+    # --- sorter log (what you'd see with docker logs) ----------------------
+
+    def add_log_lines(self, rows: list[tuple[str, str, str, str]], keep: int = 5000) -> None:
+        """rows: (account, ts, level, message). Keeps the newest `keep` lines per account."""
+        if not rows:
+            return
+        with self._lock, self._conn:
+            self._conn.executemany(
+                "INSERT INTO log_lines (account, ts, level, message) VALUES (?, ?, ?, ?)", rows
+            )
+            for account in {r[0] for r in rows}:
+                self._conn.execute(
+                    """DELETE FROM log_lines WHERE account=? AND id <= (
+                         SELECT id FROM log_lines WHERE account=? ORDER BY id DESC LIMIT 1 OFFSET ?)""",
+                    (account, account, keep),
+                )
+
+    def log_lines(
+        self, accounts: list[str], after: int = 0, limit: int = 500, min_level: str = "", search: str = ""
+    ) -> list[dict]:
+        """Newest lines for these accounts, returned oldest first."""
+        if not accounts:
+            return []
+        marks = ",".join("?" * len(accounts))
+        query, args = f"SELECT * FROM log_lines WHERE account IN ({marks}) AND id > ?", [*accounts, after]
+        if min_level == "WARNING":
+            query += " AND level IN ('WARNING', 'ERROR', 'CRITICAL')"
+        elif min_level == "ERROR":
+            query += " AND level IN ('ERROR', 'CRITICAL')"
+        if search:
+            query += " AND message LIKE ?"
+            args.append(f"%{search}%")
+        query += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        with self._lock:
+            rows = self._conn.execute(query, args).fetchall()
+        return [dict(r) for r in reversed(rows)]
 
     def action_totals(self, account: str, days: int) -> dict[str, int]:
         with self._lock:

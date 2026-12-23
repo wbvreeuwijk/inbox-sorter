@@ -25,6 +25,13 @@ from .sorter import ARCHIVE_NAME, CC_NAME, NEXTWEEK_NAME, NOREPLIES_NAME, NO_REP
 log = logging.getLogger(__name__)
 
 PERIODS = (7, 30, 90)
+EVENT_LABELS = {
+    "moved": "Filed", "trashed": "Black-holed", "learned": "Learned", "moved_back": "Moved back",
+    "unsubscribe": "Unsubscribe", "auto": "Auto-sorted", "archived": "Archived", "deleted": "Deleted (old)",
+    "cc": "CC", "autoreply": "Auto-reply", "snoozed": "Back from snooze", "ai": "Filed by AI",
+    "ai_guess": "AI guess", "assp_spam": "Reported as spam", "assp_ham": "Reported as not spam",
+    "assp_reply": "ASSP reply", "assp_failed": "ASSP report failed",
+}
 FILED = (db.MOVED, db.TRASHED, db.ARCHIVED, db.AUTO_SORTED, db.CC_SORTED, db.AUTO_REPLY, db.AI_SORTED)
 UNKNOWN_LABELS = {
     "strict": "Strict: only people you've written to stay in the inbox (Sanebox's default)",
@@ -128,7 +135,7 @@ def create_app(config: Config, store: Store) -> Flask:
     app.jinja_env.globals["csrf_token"] = csrf_token
 
     @app.template_filter("local")
-    def local_time(value: str | None) -> str:
+    def local_time(value: str | None, seconds: bool = False) -> str:
         """Show a stored UTC time in the Pi's time zone (TZ)."""
         if not value:
             return ""
@@ -138,7 +145,7 @@ def create_app(config: Config, store: Store) -> Flask:
             return value
         if when.tzinfo is None:
             when = when.replace(tzinfo=dt.timezone.utc)
-        return when.astimezone(app_settings.local_zone()).strftime("%a %d %b %H:%M")
+        return when.astimezone(app_settings.local_zone()).strftime("%a %d %b %H:%M" + (":%S" if seconds else ""))
 
     @app.before_request
     def guard() -> Response | None:
@@ -732,7 +739,37 @@ def create_app(config: Config, store: Store) -> Flask:
     @app.get("/activity")
     def activity():
         account = current_account()
-        return render_template("activity.html", account=account, events=store.recent_events(account))
+        tab = request.args.get("tab", "events")
+        action = request.args.get("action", "")
+        q = (request.args.get("q") or "").strip()
+        try:
+            limit = max(50, min(2000, int(request.args.get("limit", 200))))
+        except ValueError:
+            limit = 200
+        level = request.args.get("level", "")
+        events = store.recent_events(account, limit, action, q) if tab == "events" else []
+        lines = _log_lines(account, 0, level, q) if tab == "log" else []
+        return render_template(
+            "activity.html", account=account, tab=tab, events=events, actions=store.event_actions(account),
+            action=action, q=q, limit=limit, level=level, lines=lines, labels=EVENT_LABELS,
+        )
+
+    def _log_lines(account: str, after: int, level: str, q: str) -> list[dict]:
+        accounts = [account] + ([""] if is_admin() else [])
+        lines = store.log_lines(accounts, after=after, limit=1000, min_level=level, search=q)
+        for line in lines:
+            line["when"] = local_time(line["ts"], seconds=True)
+        return lines
+
+    @app.get("/activity/log.json")
+    def activity_log_json():
+        account = current_account()
+        try:
+            after = int(request.args.get("after", 0))
+        except ValueError:
+            after = 0
+        lines = _log_lines(account, after, request.args.get("level", ""), (request.args.get("q") or "").strip())
+        return {"lines": lines}
 
     return app
 

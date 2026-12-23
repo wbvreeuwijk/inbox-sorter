@@ -14,6 +14,8 @@
 <body>
 <header>
   <span class="brand">inbox-sorter</span>
+  <input type="checkbox" id="navtoggle" class="navtoggle" aria-label="Show menu">
+  <label for="navtoggle" class="navbutton" aria-hidden="true">Menu</label>
   <nav>
     {% set here = request.endpoint %}
     <a href="{{ url_for('dashboard', account=account) }}" class="{{ 'active' if here == 'dashboard' }}">Statistics</a>
@@ -29,15 +31,15 @@
     {% if is_admin and user %}<a href="{{ url_for('users') }}" class="{{ 'active' if here == 'users' }}">Users</a>{% endif %}
   </nav>
   {% if accounts|length > 1 %}
-  <form method="get" style="margin-left:auto">
+  <form method="get" class="acctpick">
     <select name="account" onchange="this.form.submit()" aria-label="Account">
       {% for a in accounts %}<option {{ 'selected' if a == account }}>{{ a }}</option>{% endfor %}
     </select>
   </form>
   {% endif %}
   {% if session.get('user') %}
-  <a href="{{ url_for('password_page') }}" class="muted" style="margin-left:{{ '12px' if accounts|length > 1 else 'auto' }}" title="Change your password">{{ session.get('user') }}</a>
-  <form method="post" action="{{ url_for('logout') }}" class="logout" style="margin-left:12px"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
+  <a href="{{ url_for('password_page') }}" class="muted userlink {{ 'push' if accounts|length <= 1 }}" title="Change your password">{{ session.get('user') }}</a>
+  <form method="post" action="{{ url_for('logout') }}" class="logout"><input type="hidden" name="csrf" value="{{ csrf_token() }}">
     <button>Log out</button>
   </form>
   {% endif %}

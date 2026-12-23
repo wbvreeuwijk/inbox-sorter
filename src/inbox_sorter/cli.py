@@ -134,6 +134,8 @@ def cmd_run(config: Config, args) -> int:
     if args.dry_run:
         config.dry_run = True
     store = Store(config.db_path)
+    from . import logbook
+    logbook.install(store)
     store.prune_filed()
     store.prune_events()
     registry = Registry(config, store)
